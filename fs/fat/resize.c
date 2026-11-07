@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Online FAT32 shrinking without cluster relocation. */
+/* Online FAT32 shrinking. */
 
 #include <linux/blkdev.h>
 #include <linux/capability.h>
@@ -115,7 +115,8 @@ static int fat_shrink_commit(struct super_block *sb, u32 sectors,
 	return err;
 }
 
-static int fat_shrink(struct super_block *sb, u32 sectors)
+static int fat_shrink(struct super_block *sb, u32 sectors, bool relocate,
+		      struct fat_move_ctx *ctx)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	struct buffer_head *boot, *backup = NULL;
@@ -152,7 +153,7 @@ static int fat_shrink(struct super_block *sb, u32 sectors)
 	if (clusters <= MAX_FAT16)
 		goto out;
 	max_cluster = clusters + FAT_START_ENT;
-	if (sbi->root_cluster >= max_cluster) {
+	if (!relocate && sbi->root_cluster >= max_cluster) {
 		err = -EBUSY;
 		goto out;
 	}
@@ -202,6 +203,11 @@ static int fat_shrink(struct super_block *sb, u32 sectors)
 				backup_info = NULL;
 			}
 		}
+	}
+	if (relocate) {
+		err = fat_relocate_tail(sb, max_cluster, ctx);
+		if (err)
+			goto out;
 	}
 	err = fat_shrink_check_fats(sb, max_cluster, &free_clusters);
 	if (err)
@@ -266,14 +272,22 @@ int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *
 
 	if (!is_fat32(sbi))
 		return -EOPNOTSUPP;
+	err = fat_move_read_lock(sb);
+	if (err)
+		return err;
 	mutex_lock(&sbi->s_lock);
 	err = fat_read_volume_geometry(sb, geometry);
 	mutex_unlock(&sbi->s_lock);
+	fat_move_read_unlock(sb);
 	return err;
 }
 
-static int fat_validate_volume_change(struct super_block *sb,
-				      const struct fat_volume_change *change)
+enum fat_resize_op {
+	FAT_SHRINK,
+	FAT_SHRINK_TAIL,
+};
+
+static int fat_volume_change_op(struct super_block *sb, const struct fat_volume_change *change)
 {
 	u64 geometry = change->old_start | change->old_size |
 		       change->new_start | change->new_size;
@@ -282,15 +296,21 @@ static int fat_validate_volume_change(struct super_block *sb,
 	    !IS_ALIGNED(geometry, sb->s_blocksize) ||
 	    (geometry >> sb->s_blocksize_bits) > U32_MAX)
 		return -EINVAL;
-	if (change->flags)
-		return -EINVAL;
+	if (change->flags) {
+		if (change->flags != FAT_VOLUME_CHANGE_RELOCATE_TAIL ||
+		    change->old_start != change->new_start ||
+		    change->old_size == change->new_size)
+			return -EINVAL;
+		return FAT_SHRINK_TAIL;
+	}
 	if (change->old_start == change->new_start)
-		return 0;
+		return FAT_SHRINK;
 	return -EINVAL;
 }
 
 static int fat_apply_volume_change(struct super_block *sb,
-				   const struct fat_volume_change *change)
+				   const struct fat_volume_change *change,
+				   enum fat_resize_op op, struct fat_move_ctx *ctx)
 {
 	struct fat_volume_geometry geometry;
 	int err;
@@ -302,33 +322,36 @@ static int fat_apply_volume_change(struct super_block *sb,
 		return 0;
 	if (geometry.start != change->old_start || geometry.size != change->old_size)
 		return -ESTALE;
-	return fat_shrink(sb, change->new_size >> sb->s_blocksize_bits);
+	return fat_shrink(sb, change->new_size >> sb->s_blocksize_bits,
+			  op == FAT_SHRINK_TAIL, ctx);
 }
 
-int fat_change_volume(struct file *file, const struct fat_volume_change *change)
+static int fat_resize_or_move(struct file *file, const struct fat_volume_change *change,
+			      enum fat_resize_op op)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_ctx ctx = {};
 	unsigned int nofs_flag;
+	bool relocate = op != FAT_SHRINK;
 	int err, thaw_err;
 
-	if (!capable(CAP_SYS_ADMIN))
-		return -EPERM;
 	if (!is_fat32(sbi))
 		return -EOPNOTSUPP;
-	err = fat_validate_volume_change(sb, change);
-	if (err)
-		return err;
+	if (READ_ONCE(sbi->relocate_failed))
+		return -EIO;
 	err = mnt_get_write_access(file->f_path.mnt);
 	if (err)
 		return err;
 
 	/* Do not enter filesystem reclaim while eviction is frozen. */
 	nofs_flag = memalloc_nofs_save();
-	err = freeze_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, change);
+	err = freeze_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &ctx);
 	if (err)
 		goto out_access;
 	down_read(&sb->s_umount);
+	if (relocate)
+		down_write(&sbi->relocate_lock);
 	if (sb_rdonly(sb) || bdev_read_only(sb->s_bdev)) {
 		err = -EROFS;
 		goto out_thaw;
@@ -340,17 +363,46 @@ int fat_change_volume(struct file *file, const struct fat_volume_change *change)
 	if (!err) {
 		mutex_lock(&sbi->s_lock);
 		mutex_lock(&sbi->fat_lock);
-		err = fat_apply_volume_change(sb, change);
+		err = fat_apply_volume_change(sb, change, op, &ctx);
 		mutex_unlock(&sbi->fat_lock);
 		mutex_unlock(&sbi->s_lock);
 	}
 out_thaw:
+	if (relocate) {
+		fat_move_unlock(&ctx);
+		up_write(&sbi->relocate_lock);
+	}
 	up_read(&sb->s_umount);
-	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, change);
+	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &ctx);
 	if (!err)
 		err = thaw_err;
+	if (relocate) {
+		/* Leave uncertain mappings inaccessible until mount-time replay. */
+		if (sbi->relocate_failed) {
+			down_write(&sb->s_umount);
+			if (sb->s_writers.frozen == SB_UNFROZEN)
+				sb->s_flags |= SB_RDONLY;
+			up_write(&sb->s_umount);
+		}
+		fat_move_release(&ctx);
+	}
 out_access:
 	memalloc_nofs_restore(nofs_flag);
 	mnt_put_write_access(file->f_path.mnt);
 	return err;
+}
+
+int fat_change_volume(struct file *file, const struct fat_volume_change *change)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	int op;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!is_fat32(MSDOS_SB(sb)))
+		return -EOPNOTSUPP;
+	op = fat_volume_change_op(sb, change);
+	if (op < 0)
+		return op;
+	return fat_resize_or_move(file, change, op);
 }

@@ -18,6 +18,10 @@
 #include <linux/security.h>
 #include <linux/falloc.h>
 #include <linux/fileattr.h>
+#include <linux/mm.h>
+#include <linux/pagemap.h>
+#include <linux/splice.h>
+#include <linux/uio.h>
 #include "fat.h"
 
 static long fat_fallocate(struct file *file, int mode,
@@ -146,7 +150,10 @@ static int fat_ioctl_fitrim(struct inode *inode, unsigned long arg)
 
 	/* Serialize discard with a volume shrink, including its final flush. */
 	sb_start_write(sb);
-	err = fat_trim_fs(inode, &range);
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		err = -EIO;
+	else
+		err = fat_trim_fs(inode, &range);
 	sb_end_write(sb);
 	if (err < 0)
 		return err;
@@ -211,6 +218,8 @@ int fat_file_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 	struct inode *fat_inode = MSDOS_SB(inode->i_sb)->fat_inode;
 	int err;
 
+	if (READ_ONCE(MSDOS_SB(inode->i_sb)->relocate_failed))
+		return -EIO;
 	err = simple_fsync_noflush(filp, start, end, datasync);
 	if (err)
 		return err;
@@ -223,17 +232,205 @@ int fat_file_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 }
 
 
+/* Direct reads serialize with relocation through DIO_LOCKING and dio_wait. */
+static ssize_t fat_read_direct(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct file *file = iocb->ki_filp;
+	size_t count = iov_iter_count(iter);
+	ssize_t ret;
+
+	ret = kiocb_write_and_wait(iocb, count);
+	if (ret < 0)
+		return ret;
+	file_accessed(file);
+	ret = file->f_mapping->a_ops->direct_IO(iocb, iter);
+	if (ret >= 0) {
+		iocb->ki_pos += ret;
+		count -= ret;
+	}
+	if (ret != -EIOCBQUEUED)
+		iov_iter_revert(iter, count - iov_iter_count(iter));
+	return ret;
+}
+
+static ssize_t fat_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct super_block *sb = file_inode(iocb->ki_filp)->i_sb;
+	ssize_t ret = 0, done = 0;
+	char *buffer;
+
+	if (!iov_iter_count(iter))
+		return 0;
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		return -EIO;
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		done = fat_read_direct(iocb, iter);
+		if (done < 0 || !iov_iter_count(iter) ||
+		    iocb->ki_pos >= i_size_read(file_inode(iocb->ki_filp)))
+			return done;
+	}
+	if (!user_backed_iter(iter)) {
+		ret = fat_move_read_lock(sb);
+		if (!ret) {
+			ret = filemap_read(iocb, iter, done);
+			fat_move_read_unlock(sb);
+			return ret;
+		}
+		return done ?: ret;
+	}
+
+	/*
+	 * User copies may fault on this filesystem, or wait for its thaw.
+	 * Keep them outside the relocation gate, with no stale folio held.
+	 */
+	buffer = kmalloc(PAGE_SIZE, GFP_NOFS);
+	if (!buffer)
+		return done ?: -ENOMEM;
+	while (iov_iter_count(iter)) {
+		struct kvec vec = { buffer, min_t(size_t, PAGE_SIZE, iov_iter_count(iter)) };
+		struct iov_iter to;
+		size_t copied;
+
+		if (done && (iocb->ki_flags & IOCB_WAITQ))
+			iocb->ki_flags |= IOCB_NOWAIT;
+		iov_iter_kvec(&to, ITER_DEST, &vec, 1, vec.iov_len);
+		ret = fat_move_read_lock(sb);
+		if (ret)
+			break;
+		ret = filemap_read(iocb, &to, 0);
+		fat_move_read_unlock(sb);
+		if (ret <= 0)
+			break;
+		copied = copy_to_iter(buffer, ret, iter);
+		iocb->ki_pos -= ret - copied;
+		done += copied;
+		if (copied != ret) {
+			ret = -EFAULT;
+			break;
+		}
+		if (ret < vec.iov_len)
+			break;
+	}
+	kfree(buffer);
+	return done ?: ret;
+}
+
+static ssize_t fat_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+{
+	if (READ_ONCE(MSDOS_SB(file_inode(iocb->ki_filp)->i_sb)->relocate_failed))
+		return -EIO;
+	return generic_file_write_iter(iocb, iter);
+}
+
+static ssize_t fat_splice_read(struct file *file, loff_t *pos,
+			       struct pipe_inode_info *pipe, size_t len,
+			       unsigned int flags)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	ssize_t ret = fat_move_read_lock(sb);
+
+	if (ret)
+		return ret;
+	ret = filemap_splice_read(file, pos, pipe, len, flags);
+	fat_move_read_unlock(sb);
+	return ret;
+}
+
+static ssize_t fat_splice_write(struct pipe_inode_info *pipe, struct file *file,
+				loff_t *pos, size_t len, unsigned int flags)
+{
+	if (READ_ONCE(MSDOS_SB(file_inode(file)->i_sb)->relocate_failed))
+		return -EIO;
+	return iter_file_splice_write(pipe, file, pos, len, flags);
+}
+
+static int fat_fadvise(struct file *file, loff_t offset, loff_t len, int advice)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	int ret = fat_move_read_lock(sb);
+
+	if (ret)
+		return ret;
+	ret = generic_fadvise(file, offset, len, advice);
+	fat_move_read_unlock(sb);
+	return ret;
+}
+
+#ifdef CONFIG_MMU
+static vm_fault_t fat_fault(struct vm_fault *vmf)
+{
+	struct file *file = get_file(vmf->vma->vm_file);
+	struct super_block *sb = file_inode(file)->i_sb;
+	vm_fault_t ret = VM_FAULT_SIGBUS;
+
+	if (!fat_move_read_lock(sb)) {
+		ret = filemap_fault(vmf);
+		fat_move_read_unlock(sb);
+	}
+	fput(file);
+	return ret;
+}
+
+static vm_fault_t fat_page_mkwrite(struct vm_fault *vmf)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct address_space *mapping = file->f_mapping;
+	struct super_block *sb = mapping->host->i_sb;
+	struct folio *folio = page_folio(vmf->page);
+	vm_fault_t ret = VM_FAULT_SIGBUS;
+
+	/* Freeze protection must precede the relocation gate. */
+	sb_start_pagefault(sb);
+	if (fat_move_read_lock(sb))
+		goto out;
+	file_update_time(file);
+	folio_lock(folio);
+	if (folio->mapping != mapping) {
+		folio_unlock(folio);
+		ret = VM_FAULT_NOPAGE;
+	} else {
+		folio_mark_dirty(folio);
+		folio_wait_stable(folio);
+		ret = VM_FAULT_LOCKED;
+	}
+	fat_move_read_unlock(sb);
+out:
+	sb_end_pagefault(sb);
+	return ret;
+}
+
+static const struct vm_operations_struct fat_vm_ops = {
+	.fault = fat_fault,
+	.page_mkwrite = fat_page_mkwrite,
+};
+#endif
+
+static int fat_mmap_prepare(struct vm_area_desc *desc)
+{
+	int ret;
+
+	if (READ_ONCE(MSDOS_SB(file_inode(desc->file)->i_sb)->relocate_failed))
+		return -EIO;
+	ret = generic_file_mmap_prepare(desc);
+#ifdef CONFIG_MMU
+	if (!ret)
+		desc->vm_ops = &fat_vm_ops;
+#endif
+	return ret;
+}
+
 const struct file_operations fat_file_operations = {
 	.llseek		= generic_file_llseek,
-	.read_iter	= generic_file_read_iter,
-	.write_iter	= generic_file_write_iter,
-	.mmap_prepare	= generic_file_mmap_prepare,
+	.read_iter	= fat_read_iter,
+	.write_iter	= fat_write_iter,
+	.mmap_prepare	= fat_mmap_prepare,
 	.release	= fat_file_release,
 	.unlocked_ioctl	= fat_generic_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
 	.fsync		= fat_file_fsync,
-	.splice_read	= filemap_splice_read,
-	.splice_write	= iter_file_splice_write,
+	.splice_read	= fat_splice_read,
+	.splice_write	= fat_splice_write,
+	.fadvise	= fat_fadvise,
 	.fallocate	= fat_fallocate,
 	.setlease	= generic_setlease,
 };
@@ -336,6 +533,8 @@ static long fat_fallocate(struct file *file, int mode,
 	struct inode *inode = file->f_mapping->host;
 	int err = 0;
 
+	if (READ_ONCE(MSDOS_SB(inode->i_sb)->relocate_failed))
+		return -EIO;
 	/* No support for hole punch or other fallocate flags. */
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
 		return -EOPNOTSUPP;
@@ -574,6 +773,8 @@ int fat_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 	unsigned int ia_valid;
 	int error;
 
+	if (READ_ONCE(sbi->relocate_failed))
+		return -EIO;
 	/* Check for setting the inode time. */
 	ia_valid = attr->ia_valid;
 	if (ia_valid & TIMES_SET_FLAGS) {

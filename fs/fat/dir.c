@@ -589,9 +589,9 @@ struct fat_ioctl_filldir_callback {
 	int short_len;
 };
 
-static int __fat_readdir(struct inode *inode, struct file *file,
-			 struct dir_context *ctx, int short_only,
-			 struct fat_ioctl_filldir_callback *both)
+static int fat_readdir_unlocked(struct inode *inode, struct file *file,
+				struct dir_context *ctx, int short_only,
+				struct fat_ioctl_filldir_callback *both)
 {
 	struct super_block *sb = inode->i_sb;
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
@@ -735,6 +735,86 @@ fill_failed:
 out:
 	mutex_unlock(&sbi->s_lock);
 
+	return ret;
+}
+
+struct fat_readdir_buffer {
+	struct fat_ioctl_filldir_callback cb;
+	bool filled, both;
+	int len, short_len;
+	loff_t offset;
+	u64 ino;
+	unsigned int type;
+	char name[PATH_MAX];
+	char shortname[FAT_MAX_SHORT_SIZE];
+};
+
+static bool fat_collect_dirent(struct dir_context *ctx, const char *name,
+			       int len, loff_t offset, u64 ino, unsigned int type)
+{
+	struct fat_readdir_buffer *buf =
+		container_of(ctx, struct fat_readdir_buffer, cb.ctx);
+
+	if (buf->filled)
+		return false;
+	buf->filled = true;
+	buf->both = !name;
+	if (!name) {
+		name = buf->cb.longname;
+		len = buf->cb.long_len;
+		buf->short_len = buf->cb.short_len;
+		memcpy(buf->shortname, buf->cb.shortname, buf->short_len);
+	}
+	memcpy(buf->name, name, len);
+	buf->len = len;
+	buf->offset = offset;
+	buf->ino = ino;
+	buf->type = type;
+	return true;
+}
+
+static int __fat_readdir(struct inode *inode, struct file *file,
+			 struct dir_context *ctx, int short_only,
+			 struct fat_ioctl_filldir_callback *both)
+{
+	struct fat_readdir_buffer *buf;
+	int ret;
+
+	buf = kzalloc_obj(*buf, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	buf->cb.ctx.actor = fat_collect_dirent;
+	for (;;) {
+		buf->filled = false;
+		buf->cb.ctx.pos = ctx->pos;
+		ret = fat_move_read_lock(inode->i_sb);
+		if (ret)
+			break;
+		ret = fat_readdir_unlocked(inode, file, &buf->cb.ctx,
+					   short_only, both ? &buf->cb : NULL);
+		fat_move_read_unlock(inode->i_sb);
+		if (!buf->filled) {
+			ctx->pos = buf->cb.ctx.pos;
+			break;
+		}
+		/* The user actor may fault on a FAT mapping or wait for thaw. */
+		ctx->pos = buf->offset;
+		if (buf->both) {
+			both->longname = buf->name;
+			both->long_len = buf->len;
+			both->shortname = buf->shortname;
+			both->short_len = buf->short_len;
+		}
+		if (!ctx->actor(ctx, buf->both ? NULL : buf->name, buf->len,
+				buf->offset, buf->ino, buf->type)) {
+			ret = 0;
+			break;
+		}
+		ctx->pos = buf->cb.ctx.pos;
+		if (ret)
+			break;
+	}
+	kfree(buf);
 	return ret;
 }
 

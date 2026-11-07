@@ -274,7 +274,11 @@ static struct dentry *fat_get_parent(struct dentry *child_dir)
 	struct msdos_dir_entry *de;
 	struct inode *parent_inode = NULL;
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	int err;
 
+	err = fat_move_read_lock(sb);
+	if (err)
+		return ERR_PTR(err);
 	if (!fat_get_dotdot_entry(d_inode(child_dir), &bh, &de)) {
 		int parent_logstart = fat_get_start(sbi, de);
 		parent_inode = fat_dget(sb, parent_logstart);
@@ -282,6 +286,7 @@ static struct dentry *fat_get_parent(struct dentry *child_dir)
 			parent_inode = fat_rebuild_parent(sb, parent_logstart);
 	}
 	brelse(bh);
+	fat_move_read_unlock(sb);
 
 	return d_obtain_alias(parent_inode);
 }

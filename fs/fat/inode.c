@@ -188,6 +188,8 @@ static int fat_get_block(struct inode *inode, sector_t iblock,
 	unsigned long max_blocks = bh_result->b_size >> inode->i_blkbits;
 	int err;
 
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		return -EIO;
 	err = __fat_get_block(inode, iblock, &max_blocks, bh_result, create);
 	if (err)
 		return err;
@@ -320,10 +322,13 @@ static sector_t _fat_bmap(struct address_space *mapping, sector_t block)
 {
 	sector_t blocknr;
 
+	if (fat_move_read_lock(mapping->host->i_sb))
+		return 0;
 	/* fat_get_cluster() assumes the requested blocknr isn't truncated. */
 	down_read(&MSDOS_I(mapping->host)->truncate_lock);
 	blocknr = generic_block_bmap(mapping, block, fat_get_block_bmap);
 	up_read(&MSDOS_I(mapping->host)->truncate_lock);
+	fat_move_read_unlock(mapping->host->i_sb);
 
 	return blocknr;
 }
@@ -692,6 +697,8 @@ static void fat_free_eofblocks(struct inode *inode)
 static void fat_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
+	if (READ_ONCE(MSDOS_SB(inode->i_sb)->relocate_failed))
+		goto clear;
 	if (!inode->i_nlink) {
 		sb_start_intwrite(inode->i_sb);
 		inode->i_size = 0;
@@ -702,6 +709,7 @@ static void fat_evict_inode(struct inode *inode)
 		fat_free_eofblocks(inode);
 	}
 
+clear:
 	mmb_invalidate(&MSDOS_I(inode)->i_metadata_bhs);
 	clear_inode(inode);
 	fat_cache_inval_inode(inode);
@@ -961,6 +969,8 @@ static int fat_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err;
 
+	if (READ_ONCE(MSDOS_SB(inode->i_sb)->relocate_failed))
+		return -EIO;
 	if (inode->i_ino == MSDOS_FSINFO_INO) {
 		struct super_block *sb = inode->i_sb;
 
@@ -1600,6 +1610,7 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 	if (!sbi)
 		return -ENOMEM;
 	sb->s_fs_info = sbi;
+	init_rwsem(&sbi->relocate_lock);
 
 	sb->s_flags |= SB_NODIRATIME;
 	sb->s_magic = MSDOS_SUPER_MAGIC;
@@ -1871,7 +1882,11 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 	fsinfo_inode->i_ino = MSDOS_FSINFO_INO;
 	sbi->fsinfo_inode = fsinfo_inode;
 	insert_inode_hash(fsinfo_inode);
+	error = fat_recover_move(sb);
+	if (error)
+		goto out_fail;
 
+	error = -ENOMEM;
 	root_inode = new_inode(sb);
 	if (!root_inode)
 		goto out_fail;

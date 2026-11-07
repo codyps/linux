@@ -107,6 +107,9 @@ struct __fat_dirent {
 #define FAT_IOCTL_CHANGE_VOLUME		_IOW('r', 0x14, struct fat_volume_change)
 #define FAT_IOCTL_GET_VOLUME_GEOMETRY	_IOR('r', 0x18, struct fat_volume_geometry)
 
+/* Allow an end shrink to evacuate allocated tail clusters. */
+#define FAT_VOLUME_CHANGE_RELOCATE_TAIL	(1ULL << 0)
+
 /* Byte offsets and sizes relative to the mounted block device. */
 struct fat_volume_change {
 	__u64 old_start;

@@ -11,6 +11,11 @@ modules first if they are not built in. No existing export is disconnected.
 
 ``shrink`` checks the ioctl's successful and rejected operations, concurrent
 writes, preallocation, unlinked files, and remounting a shortened image.
+It also checks relocation through live descriptors, mmap, moved directories
+and directory continuation clusters, the root directory, and raw-device cache
+aliases. It covers shared and private mmap, direct and partial reads, legacy
+directory-listing ioctls, concurrent reads/listings into FAT-backed mmap buffers,
+and insufficient evacuation space.
 
 ``shrink_fault`` runs a local NBD server over a socket pair. Each request's
 data enters a private RAM cache. Only explicit persistence operations modify
@@ -24,10 +29,21 @@ The tests first trace a successful shrink, then repeat it with:
 * power loss after every sector persistence operation and flush boundary,
   including interruption in the middle of a flush.
 
+Relocation variants place a file head, two consecutive chain clusters, a
+directory containing a nested directory, or the root in the tail. They run
+the same fault matrix during cluster copying, redo publication, pointer
+updates, freeing the source, clearing redo, and committing the smaller size.
+File, directory, and root cases additionally test immediate power loss after
+a returned EIO and errors that persist through the driver's retry attempt.
+
 After an EIO, the tests create and sync another file before disconnecting, to
 check that error cleanup thaws writes and later FSInfo writeback stays safe.
 After power loss, the server exits immediately without replying or flushing.
 The remaining image is mounted through a fresh loop device with ``usefree``.
+If redo remains pending, the test first requires a read-only mount to fail
+with ``EROFS``, then mounts writable to perform recovery before inspecting
+allocation or running fsck. Persistent I/O errors need not leave the original
+mount writable; its replacement must recover without exposing stale mappings.
 The tests verify the original data, compare reported free space with a direct
 FAT scan, retry the shrink, shorten the image, and require a read-only fsck to
 find no structural inconsistencies. Before fsck they acknowledge the simulated
@@ -43,3 +59,5 @@ Individual cases can be selected with the kselftest harness, for example::
 
     ./shrink_fault -r shrink_fault.volatile_cache.write_errors
     ./shrink_fault -r shrink_fault.reverse_flush.power_loss
+    ./shrink_fault -r shrink_fault.move_directory.power_loss
+    ./shrink_fault -r shrink_fault.move_root.persistent_errors

@@ -240,7 +240,8 @@ must be aligned to the filesystem's logical sector size.
 * A fixed start with a smaller length shrinks the volume from the end.
 * Identical geometry is a no-op when it matches the active volume.
 
-Set ``flags`` to zero.
+Use ``FAT_VOLUME_CHANGE_RELOCATE_TAIL`` to allow evacuation of allocated
+clusters during an end shrink. Set ``flags`` to zero for other requests.
 Unsupported geometry and flags return ``EINVAL``. The kernel compares the
 active geometry while the filesystem is frozen. A valid request can be
 retried unchanged after recovery. It succeeds if the requested destination
@@ -257,9 +258,10 @@ FAT mirroring.
 
 The filesystem stays mounted, but writes, discard, and allocation changes
 are paused while all FAT copies are scanned and the metadata is committed.
-Reads can continue because retained clusters do not move. Every cluster
-removed must be free in every FAT copy, including any preallocation or
-open-but-unlinked file's allocation. An occupied tail returns ``EBUSY``;
+With zero flags, reads can continue because retained clusters do not move.
+In that mode, each removed cluster must be free in every FAT copy, including
+preallocated clusters and clusters held by open-but-unlinked files.
+An occupied tail returns ``EBUSY``;
 a retained FAT entry pointing into the tail returns ``EUCLEAN``. Invalid
 sizes or unsupported boot metadata return ``EINVAL``. Validation failures
 do not change the geometry.
@@ -303,6 +305,69 @@ and remount before retrying. Ordinary FAT power-failure limitations apply.
 The fault tests in ``tools/testing/selftests/filesystems/fat/shrink_fault.c``
 exercise sector-atomic writes and a device that honors successful flushes;
 they do not cover torn sectors or devices that lie about flush completion.
+
+Relocating allocated clusters
+----------------------------
+
+With ``FAT_VOLUME_CHANGE_RELOCATE_TAIL``, the driver evacuates allocated tail
+clusters into free clusters below the new end. It supports regular files,
+directories, the FAT32 root directory, open files, preallocation, and
+open-but-unlinked files. Tail relocation requires a VFAT mount without
+the ``nfs`` option, matching FAT copies, and zeroed primary FSInfo reserved1
+bytes. Nonzero reserved bytes return ``EOPNOTSUPP`` without being overwritten.
+
+The mount and file descriptors stay valid. Reads, mapping faults, and writes
+pause for the evacuation and shrink; their pause is not bounded independently
+of the amount of data or metadata. Logical offsets, inode numbers, directory
+positions, names, file contents, and private mmap changes are preserved. Active swapfiles, pinned
+pages, or an inode that cannot be safely locked return ``EBUSY``. Insufficient
+space below the target returns ``ENOSPC``. Cross-linked, cyclic, or unowned
+allocation chains return ``EUCLEAN`` before relocation starts. Allocated bad
+clusters in the removed range are rejected. Preflight indexes use about eight
+bytes per cluster plus a bitmap, directory records, and inode references;
+allocation failure returns ``ENOMEM``.
+
+For each cluster the driver copies and flushes its data, persists a redo
+record, publishes the destination FAT entries and referring metadata, frees
+the old cluster, then clears and flushes the record. It updates cached cluster
+maps and live directory-entry positions before resuming I/O. The record uses
+44 bytes at offset 4 of the primary FSInfo sector; completed moves restore
+these reserved bytes to zero. Its fields, relative to the record's beginning,
+are:
+
+====== ===== ===============================================
+Offset Bytes Field
+====== ===== ===============================================
+0      8     ``FATMOV01`` magic and format version
+8      4     Source cluster
+12     4     Destination cluster
+16     4     Original next FAT entry
+20     4     Predecessor cluster, or zero for a chain head
+24     4     Original exclusive maximum cluster number
+28     4     Data-region start in filesystem logical sectors
+32     4     Sectors per cluster
+36     4     Original root cluster
+40     4     CRC32 of bytes 0..39, initial value ~0, no final XOR
+====== ===== ===============================================
+
+Integer fields and the CRC are little-endian. The CRC uses ``crc32_le()``.
+The complete record fits in a single 512-byte atomic sector, including on
+volumes with larger logical sectors. The driver replays a valid pending
+record before constructing the root inode on a writable mount. A read-only
+mount with a pending record fails with ``EROFS``; a writable mount rejects
+an invalid record with ``EUCLEAN``. This is a Linux recovery extension while
+a move is pending.
+
+An unsuccessful call can leave completed moves in place. It never permits
+userspace to shorten the backing device unless the ioctl succeeds. If an
+I/O error cannot be recovered immediately, the mounted driver fences file
+access until remount rather than expose uncertain mappings. After an error
+or power failure during relocation, remount writable with this driver to
+replay the record **before running fsck or accessing the volume with another
+FAT implementation**. Foreign drivers and repair tools do not understand the
+pending record. Normal FAT crash limitations for open-but-unlinked files and
+ordinary file writes still apply. Torn sectors and dishonest flush completion
+are outside this recovery protocol's guarantees.
 
 
 LIMITATION

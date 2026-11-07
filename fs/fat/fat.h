@@ -85,6 +85,8 @@ struct msdos_sb_info {
 	unsigned int free_clusters;  /* -1 if undefined */
 	unsigned int free_clus_valid; /* is free_clusters valid? */
 	bool shrink_pending;         /* suppress FSInfo hints after an I/O error */
+	struct rw_semaphore relocate_lock;
+	bool relocate_failed;
 	struct fat_mount_options options;
 	struct nls_table *nls_disk;   /* Codepage used on disk */
 	struct nls_table *nls_io;     /* Charset used for input and display */
@@ -407,6 +409,36 @@ extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg);
 int fat_change_volume(struct file *file, const struct fat_volume_change *change);
 int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
+
+struct fat_move_ctx {
+	struct inode **inodes;
+	unsigned int nr_inodes;
+	unsigned int nr_regular;
+	unsigned int nr_locked;
+	void *state;
+};
+
+int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ctx);
+int fat_recover_move(struct super_block *sb);
+void fat_move_unlock(struct fat_move_ctx *ctx);
+void fat_move_release(struct fat_move_ctx *ctx);
+
+static inline int fat_move_read_lock(struct super_block *sb)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+
+	down_read(&sbi->relocate_lock);
+	if (unlikely(sbi->relocate_failed)) {
+		up_read(&sbi->relocate_lock);
+		return -EIO;
+	}
+	return 0;
+}
+
+static inline void fat_move_read_unlock(struct super_block *sb)
+{
+	up_read(&MSDOS_SB(sb)->relocate_lock);
+}
 extern const struct file_operations fat_file_operations;
 extern const struct inode_operations fat_file_inode_operations;
 extern int fat_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,

@@ -21,6 +21,7 @@ struct fault_disk {
 	bool fail_after;
 	bool write_through;
 	bool reverse;
+	bool persistent;
 };
 
 static int fault_io(int fd, void *buffer, size_t len, bool send)
@@ -119,7 +120,8 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 				_exit(1);
 			index = atomic_load(&disk->armed) ?
 				atomic_fetch_add(&disk->writes, 1) + 1 : 0;
-			fail = index && index == disk->fail_write && !atomic_load(&disk->hit);
+			fail = index && disk->fail_write && index >= disk->fail_write &&
+				(disk->persistent || !atomic_load(&disk->hit));
 			if (!fail || disk->fail_after)
 				memcpy(cache + offset, payload, len);
 			free(payload);
@@ -139,7 +141,8 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 		case NBD_CMD_FLUSH:
 			index = atomic_load(&disk->armed) ?
 				atomic_fetch_add(&disk->flushes, 1) + 1 : 0;
-			fail = index && index == disk->fail_flush && !atomic_load(&disk->hit);
+			fail = index && disk->fail_flush && index >= disk->fail_flush &&
+				(disk->persistent || !atomic_load(&disk->hit));
 			if ((!fail || disk->fail_after) &&
 			    fault_flush(disk, image, cache, dirty, sectors))
 				_exit(1);

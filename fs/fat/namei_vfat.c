@@ -695,8 +695,8 @@ static int vfat_find(struct inode *dir, const struct qstr *qname,
 	return fat_search_long(dir, qname->name, len, sinfo);
 }
 
-static struct dentry *vfat_lookup(struct inode *dir, struct dentry *dentry,
-				  unsigned int flags)
+static struct dentry *vfat_lookup_unlocked(struct inode *dir, struct dentry *dentry,
+					   unsigned int flags)
 {
 	struct super_block *sb = dir->i_sb;
 	struct fat_slot_info sinfo;
@@ -753,6 +753,19 @@ error:
 	return ERR_PTR(err);
 }
 
+static struct dentry *vfat_lookup(struct inode *dir, struct dentry *dentry,
+				  unsigned int flags)
+{
+	struct dentry *ret;
+	int err = fat_move_read_lock(dir->i_sb);
+
+	if (err)
+		return ERR_PTR(err);
+	ret = vfat_lookup_unlocked(dir, dentry, flags);
+	fat_move_read_unlock(dir->i_sb);
+	return ret;
+}
+
 static int vfat_create(const struct mnt_idmap *idmap, struct inode *dir,
 		       struct dentry *dentry, umode_t mode)
 {
@@ -761,6 +774,9 @@ static int vfat_create(const struct mnt_idmap *idmap, struct inode *dir,
 	struct fat_slot_info sinfo;
 	struct timespec64 ts;
 	int err;
+
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		return -EIO;
 
 	mutex_lock(&MSDOS_SB(sb)->s_lock);
 
@@ -797,6 +813,9 @@ static int vfat_rmdir(struct inode *dir, struct dentry *dentry)
 	struct fat_slot_info sinfo;
 	int err;
 
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		return -EIO;
+
 	mutex_lock(&MSDOS_SB(sb)->s_lock);
 
 	err = fat_dir_empty(inode);
@@ -828,6 +847,9 @@ static int vfat_unlink(struct inode *dir, struct dentry *dentry)
 	struct fat_slot_info sinfo;
 	int err;
 
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		return -EIO;
+
 	mutex_lock(&MSDOS_SB(sb)->s_lock);
 
 	err = vfat_find(dir, &dentry->d_name, &sinfo);
@@ -855,6 +877,9 @@ static struct dentry *vfat_mkdir(const struct mnt_idmap *idmap, struct inode *di
 	struct fat_slot_info sinfo;
 	struct timespec64 ts;
 	int err, cluster;
+
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed))
+		return ERR_PTR(-EIO);
 
 	mutex_lock(&MSDOS_SB(sb)->s_lock);
 
@@ -1175,6 +1200,8 @@ static int vfat_rename2(const struct mnt_idmap *idmap, struct inode *old_dir,
 			struct dentry *old_dentry, struct inode *new_dir,
 			struct dentry *new_dentry, unsigned int flags)
 {
+	if (READ_ONCE(MSDOS_SB(old_dir->i_sb)->relocate_failed))
+		return -EIO;
 	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EINVAL;
 
