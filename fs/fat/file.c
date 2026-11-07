@@ -144,7 +144,10 @@ static int fat_ioctl_fitrim(struct inode *inode, unsigned long arg)
 
 	range.minlen = max(range.minlen, bdev_discard_granularity(sb->s_bdev));
 
+	/* Serialize discard with a volume shrink, including its final flush. */
+	sb_start_write(sb);
 	err = fat_trim_fs(inode, &range);
+	sb_end_write(sb);
 	if (err < 0)
 		return err;
 
@@ -168,6 +171,24 @@ long fat_generic_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return fat_ioctl_get_volume_id(inode, user_attr);
 	case FITRIM:
 		return fat_ioctl_fitrim(inode, arg);
+	case FAT_IOCTL_CHANGE_VOLUME: {
+		struct fat_volume_change change;
+
+		if (copy_from_user(&change, (void __user *)arg, sizeof(change)))
+			return -EFAULT;
+		return fat_change_volume(filp, &change);
+	}
+	case FAT_IOCTL_GET_VOLUME_GEOMETRY: {
+		struct fat_volume_geometry geometry;
+		int err;
+
+		err = fat_get_volume_geometry(inode->i_sb, &geometry);
+		if (err)
+			return err;
+		if (copy_to_user((void __user *)arg, &geometry, sizeof(geometry)))
+			return -EFAULT;
+		return 0;
+	}
 	default:
 		return -ENOTTY;	/* Inappropriate ioctl for device */
 	}

@@ -221,6 +221,90 @@ VFAT MOUNT OPTIONS
 
 
 
+ONLINE FAT32 VOLUME CHANGES
+===========================
+
+``FAT_IOCTL_GET_VOLUME_GEOMETRY`` returns the active geometry in a
+``struct fat_volume_geometry``. The ``start`` field is a byte offset from
+the beginning of the mounted block device. The ``size`` field is the exact
+byte length recorded in the active FAT32 boot sector. This query works on
+read-only mounts.
+
+``FAT_IOCTL_CHANGE_VOLUME`` takes a pointer to a ``struct fat_volume_change``
+on a file or directory in a writable FAT32 mount and requires
+``CAP_SYS_ADMIN``. Pass the expected active start and length in
+``old_start`` and ``old_size``, and the requested geometry in ``new_start``
+and ``new_size``. Both lengths must be nonzero, and all offsets and lengths
+must be aligned to the filesystem's logical sector size.
+
+* A fixed start with a smaller length shrinks the volume from the end.
+* Identical geometry is a no-op when it matches the active volume.
+
+Set ``flags`` to zero.
+Unsupported geometry and flags return ``EINVAL``. The kernel compares the
+active geometry while the filesystem is frozen. A valid request can be
+retried unchanged after recovery. It succeeds if the requested destination
+is already active and returns ``ESTALE`` if neither geometry matches. An
+uncertain boot sector update causes the query and retries to return
+``EIO`` until the filesystem is reopened.
+
+Shrinking from the end
+----------------------
+
+An end shrink must leave at least 65525 data clusters. It preserves the
+FAT size, cluster size, data offset, and volume start. End shrinking requires
+FAT mirroring.
+
+The filesystem stays mounted, but writes, discard, and allocation changes
+are paused while all FAT copies are scanned and the metadata is committed.
+Reads can continue because retained clusters do not move. Every cluster
+removed must be free in every FAT copy, including any preallocation or
+open-but-unlinked file's allocation. An occupied tail returns ``EBUSY``;
+a retained FAT entry pointing into the tail returns ``EUCLEAN``. Invalid
+sizes or unsupported boot metadata return ``EINVAL``. Validation failures
+do not change the geometry.
+
+For example, with ``fd`` referring to a directory in the mounted volume::
+
+    struct fat_volume_geometry current;
+    struct fat_volume_change change;
+
+    if (ioctl(fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &current) == -1)
+            return -1;
+
+    change = (struct fat_volume_change) {
+            .old_start = current.start,
+            .old_size = current.size,
+            .new_start = current.start,
+            .new_size = 128ULL * 1024 * 1024,
+    };
+    if (ioctl(fd, FAT_IOCTL_CHANGE_VOLUME, &change) == -1)
+            return -1;
+
+Only after a successful return may userspace shorten the backing partition
+or device. This ioctl does not change the partition table or device size.
+Primary and configured backup boot sectors are updated, together with the
+primary FSInfo and an identifiable backup FSInfo sector. Existing file
+handles, names, and block mappings are preserved.
+
+Before changing either boot sector, the driver flushes unknown free-space
+counts to FSInfo. It then flushes the backup boot sector and the primary
+boot sector in that order, and finally publishes exact free-space counts.
+If the operation is interrupted, recovery can therefore recalculate free
+space for whichever volume size reached the primary boot sector. Following
+a metadata write error, subsequent FSInfo writeback also saves unknown counts
+until a complete shrink succeeds or the filesystem is freshly mounted.
+
+FAT does not provide transactional metadata updates. A metadata I/O error
+can leave the volume partially shrunk even though the ioctl returns an
+error. The mounted allocator conservatively retains the smaller limit.
+Do not shorten the backing device after an error; unmount, check the volume,
+and remount before retrying. Ordinary FAT power-failure limitations apply.
+The fault tests in ``tools/testing/selftests/filesystems/fat/shrink_fault.c``
+exercise sector-atomic writes and a device that honors successful flushes;
+they do not cover torn sectors or devices that lie about flush completion.
+
+
 LIMITATION
 ==========
 

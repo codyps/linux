@@ -670,6 +670,7 @@ static void fat_free_eofblocks(struct inode *inode)
 				MSDOS_SB(inode->i_sb)->cluster_size)) {
 		int err;
 
+		sb_start_intwrite(inode->i_sb);
 		fat_truncate_blocks(inode, MSDOS_I(inode)->mmu_private);
 		/* Fallocate results in updating the i_start/iogstart
 		 * for the zero byte file. So, make it return to
@@ -684,7 +685,7 @@ static void fat_free_eofblocks(struct inode *inode)
 					"fallocated blocks, inode could be "
 					"corrupted. Please run fsck");
 		}
-
+		sb_end_intwrite(inode->i_sb);
 	}
 }
 
@@ -692,8 +693,10 @@ static void fat_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
 	if (!inode->i_nlink) {
+		sb_start_intwrite(inode->i_sb);
 		inode->i_size = 0;
 		fat_truncate_blocks(inode, 0);
+		sb_end_intwrite(inode->i_sb);
 	} else {
 		mmb_sync(&MSDOS_I(inode)->i_metadata_bhs);
 		fat_free_eofblocks(inode);
@@ -879,6 +882,7 @@ static int fat_statfs(struct dentry *dentry, struct kstatfs *buf)
 			return err;
 	}
 
+	mutex_lock(&sbi->fat_lock);
 	buf->f_type = dentry->d_sb->s_magic;
 	buf->f_bsize = sbi->cluster_size;
 	buf->f_blocks = sbi->max_cluster - FAT_START_ENT;
@@ -887,6 +891,7 @@ static int fat_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_fsid = u64_to_fsid(id);
 	buf->f_namelen =
 		(sbi->options.isvfat ? FAT_LFN_LEN : 12) * NLS_MAX_CHARSET_SIZE;
+	mutex_unlock(&sbi->fat_lock);
 
 	return 0;
 }

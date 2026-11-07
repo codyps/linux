@@ -84,6 +84,7 @@ struct msdos_sb_info {
 	unsigned int prev_free;      /* previously allocated cluster number */
 	unsigned int free_clusters;  /* -1 if undefined */
 	unsigned int free_clus_valid; /* is free_clusters valid? */
+	bool shrink_pending;         /* suppress FSInfo hints after an I/O error */
 	struct fat_mount_options options;
 	struct nls_table *nls_disk;   /* Codepage used on disk */
 	struct nls_table *nls_io;     /* Charset used for input and display */
@@ -386,7 +387,7 @@ static inline void fatent_brelse(struct fat_entry *fatent)
 
 static inline bool fat_valid_entry(struct msdos_sb_info *sbi, int entry)
 {
-	return FAT_START_ENT <= entry && entry < sbi->max_cluster;
+	return entry >= FAT_START_ENT && entry < READ_ONCE(sbi->max_cluster);
 }
 
 extern void fat_ent_access_init(struct super_block *sb);
@@ -404,6 +405,8 @@ extern int fat_trim_fs(struct inode *inode, struct fstrim_range *range);
 /* fat/file.c */
 extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg);
+int fat_change_volume(struct file *file, const struct fat_volume_change *change);
+int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
 extern const struct file_operations fat_file_operations;
 extern const struct inode_operations fat_file_inode_operations;
 extern int fat_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
