@@ -724,7 +724,7 @@ static void fat_set_state(struct super_block *sb,
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 
 	/* do not change any thing if mounted read only */
-	if (sb_rdonly(sb) && !force)
+	if (READ_ONCE(sbi->relocate_failed) || (sb_rdonly(sb) && !force))
 		return;
 
 	/* do not change state if fs was dirty */
@@ -737,7 +737,7 @@ static void fat_set_state(struct super_block *sb,
 		return;
 	}
 
-	bh = sb_bread(sb, 0);
+	bh = sb_bread(sb, sbi->volume_start);
 	if (bh == NULL) {
 		fat_msg(sb, KERN_ERR, "unable to read boot sector "
 			"to mark fs as dirty");
@@ -868,6 +868,12 @@ int fat_reconfigure(struct fs_context *fc)
 	/* make sure we update state on remount. */
 	new_rdonly = fc->sb_flags & SB_RDONLY;
 	if (new_rdonly != sb_rdonly(sb)) {
+		if (sbi->volume_start && !new_rdonly) {
+			int err = blkdev_issue_flush(sb->s_bdev);
+
+			if (err)
+				return err;
+		}
 		if (new_rdonly)
 			fat_set_state(sb, 0, 0);
 		else
@@ -1595,7 +1601,8 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 	struct msdos_sb_info *sbi;
 	u16 logical_sector_size;
 	u32 total_sectors, total_clusters, fat_clusters, rootdir_sectors;
-	u32 dir_start, data_start;
+	u32 dir_start, data_start, locator_size, locator_id;
+	u64 volume_bytes;
 	long error;
 	char buf[50];
 	struct timespec64 ts;
@@ -1661,6 +1668,21 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 		goto out_fail;
 	}
 
+	error = fat_front_read_locator(sb, bh->b_data, &volume_bytes,
+				       &locator_size, &locator_id);
+	if (error) {
+		brelse(bh);
+		goto out_fail;
+	}
+	if (volume_bytes) {
+		brelse(bh);
+		bh = sb_bread(sb, volume_bytes >> sb->s_blocksize_bits);
+		if (!bh) {
+			error = -EIO;
+			goto out_fail;
+		}
+	}
+
 	error = fat_read_bpb(sb, (struct fat_boot_sector *)bh->b_data, silent,
 		&bpb);
 	if (error == -EINVAL && sbi->options.dos1xfloppy)
@@ -1674,6 +1696,16 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 		goto out_fail;
 
 	logical_sector_size = bpb.fat_sector_size;
+	if (volume_bytes) {
+		if (logical_sector_size != locator_size ||
+		    bpb.fat32_vol_id != locator_id || bpb.fat_fat_length ||
+		    !bpb.fat32_length || bpb.fat_sectors || bpb.fat_dir_entries ||
+		    bpb.fat_total_sect > (bdev_nr_bytes(sb->s_bdev) - volume_bytes) /
+					  locator_size ||
+		    bpb.fat_total_sect > U32_MAX - volume_bytes / locator_size)
+			goto out_invalid;
+		sbi->volume_start = volume_bytes / locator_size;
+	}
 	sbi->sec_per_clus = bpb.fat_sec_per_clus;
 
 	error = -EIO;
@@ -1693,7 +1725,7 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 		}
 
 		/* Verify that the larger boot sector is fully readable */
-		bh_resize = sb_bread(sb, 0);
+		bh_resize = sb_bread(sb, sbi->volume_start);
 		if (bh_resize == NULL) {
 			fat_msg(sb, KERN_ERR, "unable to read boot sector"
 			       " (logical sector size = %lu)",
@@ -1736,6 +1768,9 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 		if (sbi->fsinfo_sector == 0)
 			sbi->fsinfo_sector = 1;
 
+		if (sbi->volume_start && sbi->fsinfo_sector >= sbi->fat_start)
+			goto out_invalid;
+		sbi->fsinfo_sector += sbi->volume_start;
 		fsinfo_bh = sb_bread(sb, sbi->fsinfo_sector);
 		if (fsinfo_bh == NULL) {
 			fat_msg(sb, KERN_ERR, "bread failed, FSINFO block"
@@ -1803,8 +1838,9 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 		goto out_invalid;
 	}
 
-	sbi->dir_start = dir_start;
-	sbi->data_start = data_start;
+	sbi->fat_start += sbi->volume_start;
+	sbi->dir_start = dir_start + sbi->volume_start;
+	sbi->data_start = data_start + sbi->volume_start;
 	total_clusters = (total_sectors - data_start) / sbi->sec_per_clus;
 
 	if (!is_fat32(sbi))
@@ -1882,6 +1918,12 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 	fsinfo_inode->i_ino = MSDOS_FSINFO_INO;
 	sbi->fsinfo_inode = fsinfo_inode;
 	insert_inode_hash(fsinfo_inode);
+	/* A prior cutover flush may have failed after the locator write. */
+	if (sbi->volume_start && !sb_rdonly(sb)) {
+		error = blkdev_issue_flush(sb->s_bdev);
+		if (error)
+			goto out_fail;
+	}
 	error = fat_recover_move(sb);
 	if (error)
 		goto out_fail;

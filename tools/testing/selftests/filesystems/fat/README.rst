@@ -61,6 +61,18 @@ and write-through storage. After each fault the test reopens the volume,
 checks every byte and the recovered extent locations, retries the remaining
 suffix, verifies the volume size, and runs a read-only fsck.
 
+Front shrink tests cover live mappings and directory lookups after cutover,
+mounting through the old start, and mounting the newly offset slice as
+ordinary FAT32. The NBD variants test both overlapping allocated clusters
+and a free staging area. They inject errors at each flush and sample writes
+and persistence points in the staged FAT copies and around locator
+publication. The simulated durable image uses the host page cache for these
+larger tests. This cache survives failure of the NBD server. Recovery checks
+the expected active start and all test data, retries from the original
+geometry when needed, and runs read-only fsck on the rebased slice. A
+same-device remount test checks that a locator visible after a failed flush
+becomes durable before the volume can resume writes.
+
 These are deterministic simulated power failures. The model assumes atomic
 512-byte sectors and truthful successful flushes; torn sectors, controller
 firmware failures, and actual electrical power interruption are outside it.

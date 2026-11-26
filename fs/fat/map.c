@@ -156,7 +156,8 @@ static int fat_fsmap_scan(struct super_block *sb, struct fat_fsmap_query *query,
 	int entry, err = 0;
 
 	end = sbi->max_cluster;
-	if (low >= fat_cluster_offset(sb, end))
+	low = max(low, (u64)sbi->volume_start << sb->s_blocksize_bits);
+	if (low >= high || low >= fat_cluster_offset(sb, end))
 		return 0;
 	if (low < data)
 		fat_fsmap_add(query, low, min(data, high), FMR_OWN_METADATA);

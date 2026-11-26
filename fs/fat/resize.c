@@ -122,11 +122,13 @@ static int fat_shrink(struct super_block *sb, u32 sectors, bool relocate,
 	struct buffer_head *boot, *backup = NULL;
 	struct buffer_head *info = NULL, *backup_info = NULL;
 	struct fat_boot_sector *b, *bb;
-	u32 old_sectors, clusters, max_cluster;
+	u32 old_sectors, clusters, max_cluster, data_start;
+	u32 start = sbi->volume_start;
 	unsigned int free_clusters, backup_sector;
 	int err = -EINVAL;
 
-	boot = sb_bread(sb, 0);
+	data_start = sbi->data_start - start;
+	boot = sb_bread(sb, start);
 	if (!boot)
 		return -EIO;
 	b = (void *)boot->b_data;
@@ -138,18 +140,18 @@ static int fat_shrink(struct super_block *sb, u32 sectors, bool relocate,
 	    get_unaligned_le16(b->fat32.version) ||
 	    get_unaligned_le16(b->sector_size) != sb->s_blocksize ||
 	    b->sec_per_clus != sbi->sec_per_clus ||
-	    le16_to_cpu(b->reserved) != sbi->fat_start ||
+	    le16_to_cpu(b->reserved) != sbi->fat_start - start ||
 	    b->fats != sbi->fats ||
 	    le32_to_cpu(b->fat32.length) != sbi->fat_length ||
 	    le32_to_cpu(b->fat32.root_cluster) != sbi->root_cluster ||
-	    le16_to_cpu(b->fat32.info_sector) != sbi->fsinfo_sector ||
+	    le16_to_cpu(b->fat32.info_sector) != sbi->fsinfo_sector - start ||
 	    le16_to_cpu(b->fat32.flags) & 0x80 ||
-	    sectors > old_sectors || sectors <= sbi->data_start ||
-	    old_sectors <= sbi->data_start ||
-	    (old_sectors - sbi->data_start) / sbi->sec_per_clus !=
+	    sectors > old_sectors || sectors <= data_start ||
+	    old_sectors <= data_start ||
+	    (old_sectors - data_start) / sbi->sec_per_clus !=
 				sbi->max_cluster - FAT_START_ENT)
 		goto out;
-	clusters = (sectors - sbi->data_start) / sbi->sec_per_clus;
+	clusters = (sectors - data_start) / sbi->sec_per_clus;
 	if (clusters <= MAX_FAT16)
 		goto out;
 	max_cluster = clusters + FAT_START_ENT;
@@ -162,7 +164,7 @@ static int fat_shrink(struct super_block *sb, u32 sectors, bool relocate,
 		goto out;
 	}
 
-	if (!sbi->fsinfo_sector || sbi->fsinfo_sector >= sbi->fat_start)
+	if (sbi->fsinfo_sector <= start || sbi->fsinfo_sector >= sbi->fat_start)
 		goto out;
 	info = sb_bread(sb, sbi->fsinfo_sector);
 	if (!info) {
@@ -173,10 +175,10 @@ static int fat_shrink(struct super_block *sb, u32 sectors, bool relocate,
 		goto out;
 	backup_sector = le16_to_cpu(b->fat32.backup_boot);
 	if (backup_sector && backup_sector != 0xffff) {
-		if (backup_sector >= sbi->fat_start ||
-		    backup_sector == sbi->fsinfo_sector)
+		if (backup_sector >= sbi->fat_start - start ||
+		    backup_sector == sbi->fsinfo_sector - start)
 			goto out;
-		backup = sb_bread(sb, backup_sector);
+		backup = sb_bread(sb, start + backup_sector);
 		if (!backup) {
 			err = -EIO;
 			goto out;
@@ -243,7 +245,7 @@ static int fat_read_volume_geometry(struct super_block *sb,
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	const struct fat_boot_sector *boot;
 	struct buffer_head *bh;
-	u32 start = 0;
+	u32 start = sbi->volume_start;
 	u32 sectors;
 
 	lockdep_assert_held(&sbi->s_lock);
@@ -285,6 +287,7 @@ int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *
 enum fat_resize_op {
 	FAT_SHRINK,
 	FAT_SHRINK_TAIL,
+	FAT_SHRINK_FRONT,
 	FAT_MOVE_FILE,
 };
 
@@ -292,6 +295,7 @@ static int fat_volume_change_op(struct super_block *sb, const struct fat_volume_
 {
 	u64 geometry = change->old_start | change->old_size |
 		       change->new_start | change->new_size;
+	u64 old_end, new_end;
 
 	if (!change->new_size || change->new_size > change->old_size ||
 	    !IS_ALIGNED(geometry, sb->s_blocksize) ||
@@ -306,6 +310,12 @@ static int fat_volume_change_op(struct super_block *sb, const struct fat_volume_
 	}
 	if (change->old_start == change->new_start)
 		return FAT_SHRINK;
+
+	/* Starts and sizes are bounded to 32-bit sector counts above. */
+	old_end = change->old_start + change->old_size;
+	new_end = change->new_start + change->new_size;
+	if (change->old_start < change->new_start && new_end == old_end)
+		return FAT_SHRINK_FRONT;
 	return -EINVAL;
 }
 
@@ -323,6 +333,8 @@ static int fat_apply_volume_change(struct super_block *sb,
 		return 0;
 	if (geometry.start != change->old_start || geometry.size != change->old_size)
 		return -ESTALE;
+	if (op == FAT_SHRINK_FRONT)
+		return fat_relocate_front(sb, change->new_start >> sb->s_blocksize_bits, ctx);
 	return fat_shrink(sb, change->new_size >> sb->s_blocksize_bits,
 			  op == FAT_SHRINK_TAIL, ctx);
 }

@@ -1186,4 +1186,186 @@ TEST_F(fat_shrink, defrag_max_batch_large_sectors)
 	free(map);
 }
 
+TEST_F_TIMEOUT(fat_shrink, front_shrink_live_and_rebase, 60)
+{
+	uint64_t start = 8ULL << 20, tail = 96ULL << 20;
+	struct fat_volume_geometry volume;
+	struct loop_info64 loop = { .lo_offset = start };
+	struct fat_move_clusters move = { .count = 1 };
+	struct fat_boot_sector boot;
+	struct statfs before, after;
+	struct stat st, new_st;
+	char bytes[512], got[512], *mapped;
+	int dir, fd, arena, retained;
+
+	mount_volume(_metadata, self, 0);
+	ASSERT_EQ(0, mkdirat(self->mount_fd, "directory long name", 0700));
+	dir = openat(self->mount_fd, "directory long name", O_RDONLY | O_DIRECTORY);
+	ASSERT_LE(0, dir);
+	fd = openat(dir, "prefix file", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	arena = openat(dir, "arena file", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, arena);
+	retained = openat(dir, "retained file", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, retained);
+	memset(bytes, 0x41, sizeof(bytes));
+	ASSERT_EQ(sizeof(bytes), write(fd, bytes, sizeof(bytes)));
+	memset(bytes, 0x72, sizeof(bytes));
+	ASSERT_EQ(sizeof(bytes), write(arena, bytes, sizeof(bytes)));
+	memset(bytes, 0x5a, sizeof(bytes));
+	ASSERT_EQ(sizeof(bytes), write(retained, bytes, sizeof(bytes)));
+
+	move.dest_cluster = start / 512 - self->data_start + 2;
+	ASSERT_EQ(0, ioctl(arena, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	move.dest_cluster = start / 512 + 512;
+	ASSERT_EQ(0, ioctl(retained, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(0, fstat(fd, &st));
+	ASSERT_EQ(0, fstatfs(fd, &before));
+
+	mapped = mmap(NULL, sizeof(bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ASSERT_NE(MAP_FAILED, mapped);
+	ASSERT_EQ(0x41, mapped[0]);
+	ASSERT_EQ(0, change_volume(dir, 0, IMAGE_SIZE, start, IMAGE_SIZE - start, 0));
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &volume));
+	ASSERT_EQ(start, volume.start);
+	ASSERT_EQ(IMAGE_SIZE - start, volume.size);
+	ASSERT_EQ(0, fstatfs(fd, &after));
+	ASSERT_EQ(before.f_blocks - start / 512, after.f_blocks);
+	ASSERT_EQ(before.f_bfree - start / 512, after.f_bfree);
+	ASSERT_EQ(0, fstatat(dir, "prefix file", &new_st, 0));
+	ASSERT_EQ(st.st_ino, new_st.st_ino);
+
+	memset(bytes, 0x41, sizeof(bytes));
+	ASSERT_EQ(0, memcmp(bytes, mapped, sizeof(bytes)));
+	memset(bytes, 0x72, sizeof(bytes));
+	ASSERT_EQ(sizeof(got), pread(arena, got, sizeof(got), 0));
+	ASSERT_EQ(0, memcmp(bytes, got, sizeof(bytes)));
+	memset(bytes, 0x5a, sizeof(bytes));
+	ASSERT_EQ(sizeof(got), pread(retained, got, sizeof(got), 0));
+	ASSERT_EQ(0, memcmp(bytes, got, sizeof(bytes)));
+	move.dest_cluster = 256;
+	ASSERT_EQ(0, ioctl(retained, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(sizeof(got), pread(retained, got, sizeof(got), 0));
+	ASSERT_EQ(0, memcmp(bytes, got, sizeof(bytes)));
+
+	mapped[0] = 0x26;
+	ASSERT_EQ(0, msync(mapped, sizeof(bytes), MS_SYNC));
+	ASSERT_EQ(0, munmap(mapped, sizeof(bytes)));
+	ASSERT_EQ(0, renameat(dir, "prefix file", dir, "renamed file"));
+	ASSERT_EQ(0, change_volume(dir, 0, IMAGE_SIZE, start, IMAGE_SIZE - start, 0));
+	ASSERT_EQ(0, shrink_to(dir, tail, 0));
+	ASSERT_EQ(sizeof(boot), pread(self->device_fd, &boot, sizeof(boot), start));
+	ASSERT_EQ(tail / 512, le32toh(boot.total_sect));
+	ASSERT_EQ(start / 512, le32toh(boot.hidden));
+
+	close(retained);
+	close(arena);
+	close(fd);
+	close(dir);
+	close(self->mount_fd);
+	self->mount_fd = -1;
+	ASSERT_EQ(0, umount(self->mountpoint));
+	self->mounted = false;
+	mount_volume(_metadata, self, MS_RDONLY);
+	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &volume));
+	ASSERT_EQ(start, volume.start);
+	ASSERT_EQ(tail, volume.size);
+	fd = openat(self->mount_fd, "directory long name/renamed file", O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(1, read(fd, got, 1));
+	ASSERT_EQ(0x26, got[0]);
+	close(fd);
+	close(self->mount_fd);
+	self->mount_fd = -1;
+	ASSERT_EQ(0, umount(self->mountpoint));
+	self->mounted = false;
+
+	ASSERT_EQ(0, ioctl(self->device_fd, LOOP_SET_STATUS64, &loop));
+	mount_volume(_metadata, self, 0);
+	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &volume));
+	ASSERT_EQ(0, volume.start);
+	ASSERT_EQ(tail, volume.size);
+	fd = openat(self->mount_fd, "directory long name/renamed file", O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(1, read(fd, got, 1));
+	ASSERT_EQ(0x26, got[0]);
+	close(fd);
+}
+
+TEST_F(fat_shrink, front_shrink_invalid_start)
+{
+	uint64_t start = 512;
+	struct fat_volume_geometry volume;
+
+	mount_volume(_metadata, self, 0);
+	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, IMAGE_SIZE,
+				    start, IMAGE_SIZE - start, 0));
+	ASSERT_EQ(EINVAL, errno);
+	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, IMAGE_SIZE,
+				    8ULL << 20, IMAGE_SIZE - (9ULL << 20), 0));
+	ASSERT_EQ(EINVAL, errno);
+	start = IMAGE_SIZE - (1ULL << 20);
+	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, IMAGE_SIZE,
+				    start, IMAGE_SIZE - start, 0));
+	ASSERT_EQ(EINVAL, errno);
+	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &volume));
+	ASSERT_EQ(0, volume.start);
+}
+
+TEST_F_TIMEOUT(fat_shrink, front_shrink_large_sectors, 60)
+{
+	uint64_t start = 8ULL << 20;
+	struct fat_volume_geometry volume;
+	char cmd[160], data[4096], got[4096], tag[512];
+	struct fat_boot_sector boot;
+	uint32_t sectors;
+	int fd;
+
+	ASSERT_EQ(0, ftruncate(self->image_fd, 512ULL << 20));
+	ASSERT_EQ(0, ioctl(self->device_fd, LOOP_SET_CAPACITY, 0));
+	snprintf(cmd, sizeof(cmd),
+		 "mkfs.fat -F 32 -s 1 -S 4096 %s >/dev/null 2>&1", self->device);
+	ASSERT_EQ(0, system(cmd));
+	ASSERT_EQ(sizeof(boot), pread(self->device_fd, &boot, sizeof(boot), 0));
+	sectors = le32toh(boot.total_sect);
+	memset(tag, 0x69, sizeof(tag));
+	ASSERT_EQ(sizeof(tag), pwrite(self->device_fd, tag, sizeof(tag), 512));
+	ASSERT_EQ(0, fsync(self->device_fd));
+	mount_volume(_metadata, self, 0);
+	fd = openat(self->mount_fd, "large logical sector", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	memset(data, 0x78, sizeof(data));
+	ASSERT_EQ(sizeof(data), write(fd, data, sizeof(data)));
+	ASSERT_EQ(0, change_volume(self->mount_fd, 0, (uint64_t)sectors * 4096,
+				   start, (uint64_t)sectors * 4096 - start, 0));
+	ASSERT_EQ(sizeof(tag), pread(self->device_fd, got, sizeof(tag), 512));
+	ASSERT_EQ(0, memcmp(tag, got, sizeof(tag)));
+	ASSERT_EQ(sizeof(boot), pread(self->device_fd, &boot, sizeof(boot), start));
+	ASSERT_EQ(sectors - start / 4096, le32toh(boot.total_sect));
+	close(fd);
+	close(self->mount_fd);
+	self->mount_fd = -1;
+	ASSERT_EQ(0, umount(self->mountpoint));
+	self->mounted = false;
+	mount_volume(_metadata, self, 0);
+	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &volume));
+	ASSERT_EQ(start, volume.start);
+	ASSERT_EQ((uint64_t)sectors * 4096 - start, volume.size);
+	fd = openat(self->mount_fd, "large logical sector", O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(sizeof(got), read(fd, got, sizeof(got)));
+	ASSERT_EQ(0, memcmp(data, got, sizeof(data)));
+	close(fd);
+}
+
+TEST_F(fat_shrink, front_shrink_corrupt_locator)
+{
+	static const char magic[] = "FATFRN01";
+
+	ASSERT_EQ(sizeof(magic) - 1, pwrite(self->device_fd, magic, sizeof(magic) - 1, 0));
+	ASSERT_EQ(0, fsync(self->device_fd));
+	ASSERT_EQ(-1, mount(self->device, self->mountpoint, "vfat", MS_RDONLY, NULL));
+	ASSERT_EQ(EUCLEAN, errno);
+}
+
 TEST_HARNESS_MAIN

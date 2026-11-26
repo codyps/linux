@@ -22,6 +22,8 @@ struct fault_disk {
 	bool write_through;
 	bool reverse;
 	bool persistent;
+	/* The host page cache survives loss of the simulated device. */
+	bool host_cache;
 };
 
 static int fault_io(int fd, void *buffer, size_t len, bool send)
@@ -55,7 +57,7 @@ static int fault_persist(struct fault_disk *disk, int image, const char *cache,
 			 unsigned char *dirty, unsigned int sector)
 {
 	if (pwrite(image, cache + sector * 512, 512, (off_t)sector * 512) != 512 ||
-	    fsync(image))
+	    (!disk->host_cache && fsync(image)))
 		return -1;
 	dirty[sector] = 0;
 	fault_checkpoint(disk);

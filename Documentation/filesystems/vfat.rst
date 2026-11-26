@@ -238,6 +238,7 @@ and ``new_size``. Both lengths must be nonzero, and all offsets and lengths
 must be aligned to the filesystem's logical sector size.
 
 * A fixed start with a smaller length shrinks the volume from the end.
+* A later start with a smaller length and a fixed end shrinks from the front.
 * Identical geometry is a no-op when it matches the active volume.
 
 Use ``FAT_VOLUME_CHANGE_RELOCATE_TAIL`` to allow evacuation of allocated
@@ -412,6 +413,51 @@ The ioctl returns zero after the whole batch is durable. A write error,
 signal or power loss can leave a prefix of the range moved. After
 recovering any pending record as described above, use FIEMAP to identify
 the remaining range and GETFSMAP to select or recheck its destination.
+
+
+Shrinking from the front
+------------------------
+
+A front shrink requires a VFAT mount without the ``nfs`` option. The new
+start must be cluster aligned and at least as large as the original reserved
+area and FATs combined. The resulting volume must still have a FAT32
+cluster count.
+
+The driver first evacuates any clusters occupied by the replacement boot
+region and FATs. It then stages the new FATs, copies the directories and
+their translated cluster references, and copies file data that lies before
+the new data area. File data already in the retained data area keeps its
+physical location. Staging requires free clusters in the retained area for
+these copies, including copies of directories whose original clusters are
+already in that area. Insufficient staging space returns ``ENOSPC``.
+Ordinary I/O pauses during staging and cutover. The mount and open file
+descriptors remain valid after cutover.
+
+After flushing the replacement layout, the driver publishes a locator at
+the old boot sector. The locator fits in one atomic 512-byte sector. It
+contains the eight bytes ``FATFRN01``, three little-endian 32-bit values
+(new start in filesystem logical sectors, logical sector size in bytes,
+and volume ID), then a little-endian CRC32 of those 20 bytes, seeded with
+all ones and with no final XOR. The new start contains an ordinary FAT32
+boot sector. A mount of the original device follows the locator. A writable
+mount flushes the locator before allowing writes to the replacement layout.
+
+On failure or interruption, reopen the original block device using this
+driver. If a move record is pending, mount writable so the driver can replay
+it. ``FAT_IOCTL_GET_VOLUME_GEOMETRY`` returns the active start and size on the
+opened device. A start of zero means that the original geometry is active,
+possibly with some clusters evacuated. The same front shrink can be retried
+in that case. An error publishing or flushing the locator fences the mounted
+filesystem until it can be reopened. The recovery model assumes atomic
+512-byte sector persistence and honest successful flushes.
+
+The ioctl changes the filesystem layout within the device. Once the new
+offset is confirmed, unmount before moving the partition boundary or
+opening a different block device that starts at the new boot sector. The
+original prefix contains the locator until it is reclaimed. Point foreign
+drivers and FAT repair tools at the rebased device. A further front shrink
+requires rebasing first. Repeating a completed request for the same offset
+on the original device succeeds.
 
 
 LIMITATION

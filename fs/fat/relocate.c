@@ -333,17 +333,17 @@ static int fat_move_root(struct super_block *sb, u32 source, u32 destination)
 
 	if (sbi->root_cluster != source && sbi->root_cluster != destination)
 		return 0;
-	primary = sb_bread(sb, 0);
+	primary = sb_bread(sb, sbi->volume_start);
 	if (!primary)
 		return -EIO;
 	b = (void *)primary->b_data;
 	backup_sector = le16_to_cpu(b->fat32.backup_boot);
 	if (backup_sector && backup_sector != 0xffff) {
-		if (backup_sector >= sbi->fat_start) {
+		if (backup_sector >= sbi->fat_start - sbi->volume_start) {
 			err = -EUCLEAN;
 			goto out;
 		}
-		backup = sb_bread(sb, backup_sector);
+		backup = sb_bread(sb, sbi->volume_start + backup_sector);
 		if (!backup) {
 			err = -EIO;
 			goto out;
@@ -588,7 +588,7 @@ static int fat_move_prepare(struct super_block *sb, struct fat_move_ctx *ctx)
 
 	if (!sbi->options.isvfat || sbi->options.nfs)
 		return -EOPNOTSUPP;
-	if (!sbi->fsinfo_sector || sbi->fsinfo_sector >= sbi->fat_start)
+	if (sbi->fsinfo_sector <= sbi->volume_start || sbi->fsinfo_sector >= sbi->fat_start)
 		return -EUCLEAN;
 	bh = sb_bread(sb, sbi->fsinfo_sector);
 	if (!bh)
@@ -655,7 +655,7 @@ static int fat_move_one(struct super_block *sb, struct fat_move_ctx *ctx,
 	rec.next = cpu_to_le32(st->fat[source]);
 	rec.predecessor = cpu_to_le32(st->prev[source]);
 	rec.max_cluster = cpu_to_le32(sbi->max_cluster);
-	rec.data_start = cpu_to_le32(sbi->data_start);
+	rec.data_start = cpu_to_le32(sbi->data_start - sbi->volume_start);
 	rec.sec_per_clus = cpu_to_le32(sbi->sec_per_clus);
 	rec.root = cpu_to_le32(sbi->root_cluster);
 	rec.crc = cpu_to_le32(crc32_le(~0U, (void *)&rec, offsetof(typeof(rec), crc)));
@@ -747,7 +747,7 @@ int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
 	clusters = DIV_ROUND_UP_ULL(i_size_read(inode), sbi->cluster_size);
 	if (move->file_cluster >= clusters || move->count > clusters - move->file_cluster)
 		return -EINVAL;
-	bh = sb_bread(sb, 0);
+	bh = sb_bread(sb, sbi->volume_start);
 	if (!bh)
 		return -EIO;
 	boot = (void *)bh->b_data;
@@ -790,6 +790,479 @@ int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
 	return 0;
 }
 
+/*
+ * The replacement layout is durable before publishing this locator at
+ * device sector zero. The locator fits in one atomic 512-byte sector.
+ * The replacement boot sector is an ordinary FAT32 boot sector.
+ */
+struct fat_front_locator {
+	u8 magic[8];
+	__le32 start;
+	__le32 sector_size;
+	__le32 vol_id;
+	__le32 crc;
+};
+
+static_assert(sizeof(struct fat_front_locator) == 24);
+
+int fat_front_read_locator(struct super_block *sb, const void *data, u64 *start,
+			   u32 *sector_size, u32 *vol_id)
+{
+	const struct fat_front_locator *loc = data;
+	u64 bytes = bdev_nr_bytes(sb->s_bdev);
+
+	*start = 0;
+	if (memcmp(loc->magic, "FATFRN01", sizeof(loc->magic)))
+		return 0;
+	if (loc->crc != cpu_to_le32(crc32_le(~0U, data, offsetof(typeof(*loc), crc))))
+		return -EUCLEAN;
+	*sector_size = le32_to_cpu(loc->sector_size);
+	*vol_id = le32_to_cpu(loc->vol_id);
+	if (*sector_size < sb->s_blocksize || *sector_size > 4096 ||
+	    !is_power_of_2(*sector_size))
+		return -EUCLEAN;
+	*start = (u64)le32_to_cpu(loc->start) * *sector_size;
+	if (!*start || *start > bytes || bytes - *start < *sector_size)
+		return -EUCLEAN;
+	return 0;
+}
+
+struct fat_front_layout {
+	u32 start;
+	u32 removed;
+	u32 limit;
+	u32 arena;
+	u32 sectors;
+	u32 hidden;
+	u32 backup;
+	u32 free_clusters;
+	__le32 *fat;
+};
+
+/*
+ * The new reserved region and FATs occupy the same number of sectors
+ * as the original ones. Requiring disjoint metadata permits staging
+ * without changing the original geometry. limit is the first old
+ * cluster that lies in the new data region.
+ */
+static int fat_front_geometry(struct super_block *sb, struct fat_front_layout *layout,
+			      struct buffer_head *boot_bh)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_boot_sector *boot = (void *)boot_bh->b_data;
+	u32 total = le32_to_cpu(boot->total_sect);
+	u32 start = layout->start;
+
+	if (get_unaligned_le16(boot_bh->b_data + 510) != 0xaa55 ||
+	    get_unaligned_le16(boot->sector_size) != sb->s_blocksize ||
+	    get_unaligned_le16(boot->sectors) || boot->fat_length ||
+	    get_unaligned_le16(boot->dir_entries) ||
+	    get_unaligned_le16(boot->fat32.version) ||
+	    (le16_to_cpu(boot->fat32.flags) & 0x80) ||
+	    boot->sec_per_clus != sbi->sec_per_clus ||
+	    le16_to_cpu(boot->reserved) != sbi->fat_start ||
+	    boot->fats != sbi->fats ||
+	    le32_to_cpu(boot->fat32.length) != sbi->fat_length ||
+	    le32_to_cpu(boot->fat32.root_cluster) != sbi->root_cluster ||
+	    le16_to_cpu(boot->fat32.info_sector) != sbi->fsinfo_sector ||
+	    total <= sbi->data_start ||
+	    (total - sbi->data_start) / sbi->sec_per_clus != sbi->max_cluster - FAT_START_ENT ||
+	    ((u64)total << sb->s_blocksize_bits) > bdev_nr_bytes(sb->s_bdev))
+		return -EUCLEAN;
+	if (start < sbi->data_start || start >= total ||
+	    !IS_ALIGNED(start, sbi->sec_per_clus))
+		return -EINVAL;
+	layout->removed = start / sbi->sec_per_clus;
+	if (layout->removed >= sbi->max_cluster - FAT_START_ENT)
+		return -EINVAL;
+	layout->limit = FAT_START_ENT + layout->removed;
+	if (sbi->max_cluster - layout->limit <= MAX_FAT16)
+		return -EINVAL;
+	layout->arena = FAT_START_ENT + (start - sbi->data_start) / sbi->sec_per_clus;
+	layout->sectors = total - start;
+	if (check_add_overflow(le32_to_cpu(boot->hidden), start, &layout->hidden))
+		return -EOVERFLOW;
+	layout->backup = le16_to_cpu(boot->fat32.backup_boot);
+	if (layout->backup == 0xffff)
+		layout->backup = 0;
+	if (layout->backup >= sbi->fat_start || layout->backup == sbi->fsinfo_sector)
+		return -EUCLEAN;
+	return 0;
+}
+
+static void fat_front_mark_dirs(struct msdos_sb_info *sbi, struct fat_move_state *st)
+{
+	struct fat_move_dir *dir;
+	u32 c;
+
+	bitmap_zero(st->seen, sbi->max_cluster);
+	list_for_each_entry(dir, &st->dirs, list)
+		for (c = dir->head; fat_move_data(sbi, c); c = st->fat[c])
+			__set_bit(c, st->seen);
+}
+
+static int fat_front_evacuate(struct super_block *sb, struct fat_move_ctx *ctx,
+			      const struct fat_front_layout *layout)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_state *st = ctx->state;
+	u32 dest = layout->limit, free = 0, need = 0, c;
+	int err;
+
+	fat_front_mark_dirs(sbi, st);
+	for (c = FAT_START_ENT; c < sbi->max_cluster; c++) {
+		if (st->fat[c] == BAD_FAT32) {
+			if (c >= layout->arena && c < layout->limit)
+				return -EBUSY;
+		} else if (st->fat[c]) {
+			if (c < layout->limit || test_bit(c, st->seen))
+				need++;
+			/* A directory staged out of the arena also needs a shadow. */
+			if (c >= layout->arena && c < layout->limit && test_bit(c, st->seen))
+				need++;
+		} else if (c >= layout->limit) {
+			free++;
+		}
+	}
+	if (need > free)
+		return -ENOSPC;
+
+	for (c = layout->arena; c < layout->limit; c++) {
+		if (!st->fat[c])
+			continue;
+		if (fatal_signal_pending(current))
+			return -ERESTARTSYS;
+		while (dest < sbi->max_cluster && st->fat[dest])
+			dest++;
+		if (dest >= sbi->max_cluster)
+			return -ENOSPC;
+		err = fat_move_one(sb, ctx, c, dest);
+		if (err)
+			return err;
+		cond_resched();
+	}
+	return 0;
+}
+
+static int fat_front_index(struct super_block *sb, struct fat_move_state *st,
+			   struct fat_front_layout *layout)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	u32 c, next, dest = layout->limit, max = sbi->max_cluster - layout->removed;
+	struct buffer_head *bh;
+
+	fat_front_mark_dirs(sbi, st);
+	/* The predecessor index is no longer needed. Reuse it for old slots. */
+	memset(st->prev, 0, sbi->max_cluster * sizeof(*st->prev));
+	layout->free_clusters = max - FAT_START_ENT;
+	for (c = FAT_START_ENT; c < sbi->max_cluster; c++) {
+		if (!st->fat[c])
+			continue;
+		if (c >= layout->limit && !test_bit(c, st->seen)) {
+			st->prev[c] = c;
+		} else if (st->fat[c] != BAD_FAT32) {
+			while (dest < sbi->max_cluster && st->fat[dest])
+				dest++;
+			if (dest >= sbi->max_cluster)
+				return -ENOSPC;
+			st->prev[c] = dest++;
+		}
+	}
+	bh = sb_bread(sb, sbi->fat_start);
+	if (!bh)
+		return -EIO;
+	memcpy(layout->fat, bh->b_data, FAT_START_ENT * sizeof(__le32));
+	brelse(bh);
+	for (c = FAT_START_ENT; c < sbi->max_cluster; c++) {
+		if (!st->prev[c])
+			continue;
+		next = st->fat[c];
+		if (fat_move_data(sbi, next))
+			next = st->prev[next] - layout->removed;
+		layout->fat[st->prev[c] - layout->removed] = cpu_to_le32(next);
+		layout->free_clusters--;
+	}
+	return 0;
+}
+
+static int fat_front_write(struct super_block *sb, sector_t sector, const void *block)
+{
+	struct buffer_head *bh = sb_getblk(sb, sector);
+	int err;
+
+	if (!bh)
+		return -ENOMEM;
+	lock_buffer(bh);
+	memcpy(bh->b_data, block, sb->s_blocksize);
+	set_buffer_uptodate(bh);
+	unlock_buffer(bh);
+	err = fat_move_flush_bh(bh);
+	brelse(bh);
+	return err;
+}
+
+static int fat_front_read(struct super_block *sb, sector_t sector, void *block)
+{
+	struct buffer_head *bh = sb_bread(sb, sector);
+
+	if (!bh)
+		return -EIO;
+	memcpy(block, bh->b_data, sb->s_blocksize);
+	brelse(bh);
+	return 0;
+}
+
+static int fat_front_directories(struct super_block *sb, struct fat_move_state *st,
+				 const struct fat_front_layout *layout, void *block)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_dir *dir;
+	struct msdos_dir_entry *de;
+	u32 c, n, i, head;
+	bool end;
+	int err;
+
+	list_for_each_entry(dir, &st->dirs, list) {
+		end = false;
+		for (c = dir->head; fat_move_data(sbi, c); c = st->fat[c]) {
+			for (n = 0; n < sbi->sec_per_clus; n++) {
+				if (fatal_signal_pending(current))
+					return -ERESTARTSYS;
+				err = fat_front_read(sb, fat_clus_to_blknr(sbi, c) + n, block);
+				if (err)
+					return err;
+				de = block;
+				for (i = 0; i < sbi->dir_per_block && !end; i++, de++) {
+					if (!de->name[0]) {
+						end = true;
+						break;
+					}
+					if (de->name[0] == DELETED_FLAG || de->attr & ATTR_VOLUME)
+						continue;
+					head = fat_get_start(sbi, de);
+					if (!head)
+						continue;
+					if (!fat_move_data(sbi, head) || !st->prev[head] ||
+					    st->fat[head] == BAD_FAT32)
+						return -EUCLEAN;
+					fat_set_start(de, st->prev[head] - layout->removed);
+				}
+				err = fat_front_write(sb, fat_clus_to_blknr(sbi, st->prev[c]) + n,
+						      block);
+				if (err)
+					return err;
+			}
+		}
+	}
+	return 0;
+}
+
+static int fat_front_stage(struct super_block *sb, struct fat_move_state *st,
+			   const struct fat_front_layout *layout, void *block,
+			   struct buffer_head *boot_bh)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_boot_sector *boot = block;
+	struct fat_boot_fsinfo *info = block;
+	u32 c, n, count = sb->s_blocksize / sizeof(__le32);
+	u32 max = sbi->max_cluster - layout->removed;
+	unsigned int copy;
+	int err;
+
+	for (c = FAT_START_ENT; c < layout->limit; c++) {
+		if (!st->prev[c] || test_bit(c, st->seen))
+			continue;
+		if (fatal_signal_pending(current))
+			return -ERESTARTSYS;
+		err = fat_move_copy(sb, c, st->prev[c]);
+		if (err)
+			return err;
+	}
+	err = fat_front_directories(sb, st, layout, block);
+	if (err)
+		return err;
+	for (n = 0; n < sbi->fat_start; n++) {
+		if (!n || n == layout->backup) {
+			memcpy(block, boot_bh->b_data, sb->s_blocksize);
+			boot->total_sect = cpu_to_le32(layout->sectors);
+			boot->hidden = cpu_to_le32(layout->hidden);
+			boot->fat32.root_cluster =
+				cpu_to_le32(st->prev[sbi->root_cluster] - layout->removed);
+			if (n)
+				boot->fat32.state &= ~FAT_STATE_DIRTY;
+		} else {
+			err = fat_front_read(sb, n, block);
+			if (err)
+				return err;
+			if (n == sbi->fsinfo_sector ||
+			    (layout->backup && n == layout->backup + sbi->fsinfo_sector &&
+			     IS_FSINFO(info))) {
+				info->free_clusters = cpu_to_le32(layout->free_clusters);
+				info->next_cluster = cpu_to_le32(FAT_START_ENT);
+			}
+		}
+		err = fat_front_write(sb, layout->start + n, block);
+		if (err)
+			return err;
+	}
+	for (n = 0; n < sbi->fat_length; n++) {
+		u64 first = (u64)n * count;
+
+		if (fatal_signal_pending(current))
+			return -ERESTARTSYS;
+		memset(block, 0, sb->s_blocksize);
+		if (first < max)
+			memcpy(block, &layout->fat[first],
+			       min_t(u64, count, max - first) * sizeof(__le32));
+		for (copy = 0; copy < sbi->fats; copy++) {
+			err = fat_front_write(sb, layout->start + sbi->fat_start +
+					      (sector_t)copy * sbi->fat_length + n, block);
+			if (err)
+				return err;
+		}
+	}
+	return blkdev_issue_flush(sb->s_bdev);
+}
+
+static int fat_front_check_inodes(struct super_block *sb, struct fat_move_ctx *ctx)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_state *st = ctx->state;
+	struct msdos_inode_info *mi;
+	sector_t block;
+	unsigned int i;
+	u32 c;
+
+	for (i = 0; i < ctx->nr_inodes; i++) {
+		mi = MSDOS_I(ctx->inodes[i]);
+		if (mi->i_start &&
+		    (!fat_move_data(sbi, mi->i_start) || !st->prev[mi->i_start]))
+			return -EUCLEAN;
+		if (mi->i_logstart &&
+		    (!fat_move_data(sbi, mi->i_logstart) || !st->prev[mi->i_logstart]))
+			return -EUCLEAN;
+		if (!mi->i_pos || ctx->inodes[i]->i_ino == MSDOS_ROOT_INO)
+			continue;
+		block = mi->i_pos >> sbi->dir_per_block_bits;
+		if (block < sbi->data_start ||
+		    block >= fat_clus_to_blknr(sbi, sbi->max_cluster))
+			return -EUCLEAN;
+		c = FAT_START_ENT + (block - sbi->data_start) / sbi->sec_per_clus;
+		if (!test_bit(c, st->seen) || !st->prev[c])
+			return -EUCLEAN;
+	}
+	return 0;
+}
+
+static void fat_front_activate(struct super_block *sb, struct fat_move_ctx *ctx,
+			       const struct fat_front_layout *layout)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_state *st = ctx->state;
+	struct msdos_inode_info *mi;
+	struct inode *inode;
+	sector_t block;
+	unsigned int i;
+	loff_t pos;
+	u32 c;
+
+	for (i = 0; i < ctx->nr_inodes; i++) {
+		inode = ctx->inodes[i];
+		mi = MSDOS_I(inode);
+		pos = mi->i_pos;
+		if (mi->i_start)
+			mi->i_start = st->prev[mi->i_start] - layout->removed;
+		if (mi->i_logstart)
+			mi->i_logstart = st->prev[mi->i_logstart] - layout->removed;
+		if (pos && inode->i_ino != MSDOS_ROOT_INO) {
+			block = pos >> sbi->dir_per_block_bits;
+			c = FAT_START_ENT + (block - sbi->data_start) / sbi->sec_per_clus;
+			pos += ((loff_t)st->prev[c] - c) * sbi->sec_per_clus * sbi->dir_per_block;
+			fat_detach(inode);
+			fat_attach(inode, pos);
+		}
+		fat_cache_inval_inode(inode);
+		mmb_invalidate(&mi->i_metadata_bhs);
+	}
+	sbi->volume_start = layout->start;
+	sbi->fat_start += layout->start;
+	sbi->fsinfo_sector += layout->start;
+	sbi->dir_start += layout->start;
+	sbi->data_start += layout->start;
+	sbi->root_cluster = st->prev[sbi->root_cluster] - layout->removed;
+	WRITE_ONCE(sbi->max_cluster, sbi->max_cluster - layout->removed);
+	sbi->prev_free = FAT_START_ENT;
+	sbi->free_clusters = layout->free_clusters;
+	sbi->free_clus_valid = 1;
+}
+
+int fat_relocate_front(struct super_block *sb, u32 start, struct fat_move_ctx *ctx)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_front_layout layout = { .start = start };
+	struct fat_front_locator *loc;
+	struct buffer_head *boot;
+	void *block = NULL;
+	int err;
+
+	if (sbi->volume_start)
+		return sbi->volume_start == start ? 0 : -EOPNOTSUPP;
+	if (sbi->shrink_pending)
+		return -EBUSY;
+	boot = sb_bread(sb, 0);
+	if (!boot)
+		return -EIO;
+	err = fat_front_geometry(sb, &layout, boot);
+	if (err)
+		goto out;
+	err = fat_move_prepare(sb, ctx);
+	if (err)
+		goto out;
+	layout.fat = kvcalloc(sbi->max_cluster - layout.removed, sizeof(__le32), GFP_NOFS);
+	block = kmalloc(sb->s_blocksize, GFP_NOFS);
+	if (!layout.fat || !block) {
+		err = -ENOMEM;
+		goto out;
+	}
+	err = fat_front_evacuate(sb, ctx, &layout);
+	if (!err)
+		err = fat_front_index(sb, ctx->state, &layout);
+	if (!err)
+		err = fat_front_check_inodes(sb, ctx);
+	if (!err)
+		err = fat_front_stage(sb, ctx->state, &layout, block, boot);
+	if (err)
+		goto out;
+
+	/* Until this write is durable, either layout can be the next mount. */
+	memcpy(block, boot->b_data, sb->s_blocksize);
+	memset(block, 0, 512);
+	loc = block;
+	memcpy(loc->magic, "FATFRN01", sizeof(loc->magic));
+	loc->start = cpu_to_le32(start);
+	loc->sector_size = cpu_to_le32(sb->s_blocksize);
+	loc->vol_id = cpu_to_le32(sbi->vol_id);
+	loc->crc = cpu_to_le32(crc32_le(~0U, block, offsetof(typeof(*loc), crc)));
+	err = fat_front_write(sb, 0, block);
+	if (!err)
+		err = blkdev_issue_flush(sb->s_bdev);
+	if (err) {
+		/* A later mount must read the result from the device itself. */
+		lock_buffer(boot);
+		clear_buffer_uptodate(boot);
+		unlock_buffer(boot);
+		WRITE_ONCE(sbi->relocate_failed, true);
+		fat_msg(sb, KERN_ERR, "front shrink cutover uncertain; remount to recover");
+	} else {
+		fat_front_activate(sb, ctx, &layout);
+	}
+out:
+	kfree(block);
+	kvfree(layout.fat);
+	brelse(boot);
+	return err;
+}
+
 int fat_recover_move(struct super_block *sb)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
@@ -822,7 +1295,7 @@ int fat_recover_move(struct super_block *sb)
 	root = le32_to_cpu(rec.root);
 	if (rec.crc != cpu_to_le32(crc32_le(~0U, (void *)&rec, offsetof(typeof(rec), crc))) ||
 	    le32_to_cpu(rec.max_cluster) != sbi->max_cluster ||
-	    le32_to_cpu(rec.data_start) != sbi->data_start ||
+	    le32_to_cpu(rec.data_start) != sbi->data_start - sbi->volume_start ||
 	    le32_to_cpu(rec.sec_per_clus) != sbi->sec_per_clus ||
 	    !fat_move_data(sbi, source) || !fat_move_data(sbi, destination) ||
 	    !fat_move_data(sbi, root) ||
