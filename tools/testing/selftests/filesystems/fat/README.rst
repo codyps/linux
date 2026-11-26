@@ -50,6 +50,17 @@ find no structural inconsistencies. Before fsck they acknowledge the simulated
 unclean shutdown by clearing only the primary boot sector's dirty mount bit;
 allocation and geometry metadata are never repaired by the test.
 
+The functional defrag tests use FIEMAP and GETFSMAP to select and verify
+destinations for the move ioctl. They check pagination, count-only queries,
+invalid and occupied destinations, a live mmap, and a full 64-cluster batch
+with 4096-byte logical sectors.
+
+The NBD defrag variants move two file clusters, either at the head or in
+the interior of the chain. They cover volatile caches in both flush orders
+and write-through storage. After each fault the test reopens the volume,
+checks every byte and the recovered extent locations, retries the remaining
+suffix, verifies the volume size, and runs a read-only fsck.
+
 These are deterministic simulated power failures. The model assumes atomic
 512-byte sectors and truthful successful flushes; torn sectors, controller
 firmware failures, and actual electrical power interruption are outside it.

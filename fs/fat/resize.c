@@ -285,6 +285,7 @@ int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *
 enum fat_resize_op {
 	FAT_SHRINK,
 	FAT_SHRINK_TAIL,
+	FAT_MOVE_FILE,
 };
 
 static int fat_volume_change_op(struct super_block *sb, const struct fat_volume_change *change)
@@ -327,11 +328,12 @@ static int fat_apply_volume_change(struct super_block *sb,
 }
 
 static int fat_resize_or_move(struct file *file, const struct fat_volume_change *change,
-			      enum fat_resize_op op)
+			      enum fat_resize_op op,
+			      const struct fat_move_clusters *move)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
-	struct fat_move_ctx ctx = {};
+	struct fat_move_ctx ctx = { .target = move ? file_inode(file) : NULL };
 	unsigned int nofs_flag;
 	bool relocate = op != FAT_SHRINK;
 	int err, thaw_err;
@@ -352,6 +354,10 @@ static int fat_resize_or_move(struct file *file, const struct fat_volume_change 
 	down_read(&sb->s_umount);
 	if (relocate)
 		down_write(&sbi->relocate_lock);
+	if (READ_ONCE(sbi->relocate_failed)) {
+		err = -EIO;
+		goto out_thaw;
+	}
 	if (sb_rdonly(sb) || bdev_read_only(sb->s_bdev)) {
 		err = -EROFS;
 		goto out_thaw;
@@ -363,7 +369,10 @@ static int fat_resize_or_move(struct file *file, const struct fat_volume_change 
 	if (!err) {
 		mutex_lock(&sbi->s_lock);
 		mutex_lock(&sbi->fat_lock);
-		err = fat_apply_volume_change(sb, change, op, &ctx);
+		if (op == FAT_MOVE_FILE)
+			err = fat_relocate_file(ctx.target, move, &ctx);
+		else
+			err = fat_apply_volume_change(sb, change, op, &ctx);
 		mutex_unlock(&sbi->fat_lock);
 		mutex_unlock(&sbi->s_lock);
 	}
@@ -404,5 +413,20 @@ int fat_change_volume(struct file *file, const struct fat_volume_change *change)
 	op = fat_volume_change_op(sb, change);
 	if (op < 0)
 		return op;
-	return fat_resize_or_move(file, change, op);
+	return fat_resize_or_move(file, change, op, NULL);
+}
+
+int fat_move_file(struct file *file, const struct fat_move_clusters *move)
+{
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!S_ISREG(file_inode(file)->i_mode))
+		return -EINVAL;
+	if (!(file->f_mode & FMODE_WRITE))
+		return -EBADF;
+	if (move->flags || !move->count)
+		return -EINVAL;
+	if (move->count > FAT_MOVE_MAX_CLUSTERS)
+		return -E2BIG;
+	return fat_resize_or_move(file, NULL, FAT_MOVE_FILE, move);
 }

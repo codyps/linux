@@ -410,7 +410,13 @@ extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 int fat_change_volume(struct file *file, const struct fat_volume_change *change);
 int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
 
+struct fiemap_extent_info;
+int fat_fiemap(struct inode *inode, struct fiemap_extent_info *info, u64 start, u64 len);
+int fat_getfsmap(struct super_block *sb, void __user *arg);
+int fat_move_file(struct file *file, const struct fat_move_clusters *move);
+
 struct fat_move_ctx {
+	struct inode *target;
 	struct inode **inodes;
 	unsigned int nr_inodes;
 	unsigned int nr_regular;
@@ -419,6 +425,8 @@ struct fat_move_ctx {
 };
 
 int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ctx);
+int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
+		      struct fat_move_ctx *ctx);
 int fat_recover_move(struct super_block *sb);
 void fat_move_unlock(struct fat_move_ctx *ctx);
 void fat_move_release(struct fat_move_ctx *ctx);

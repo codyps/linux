@@ -370,6 +370,50 @@ ordinary file writes still apply. Torn sectors and dishonest flush completion
 are outside this recovery protocol's guarantees.
 
 
+Regular file defragmentation
+----------------------------
+
+On FAT32, ``FS_IOC_FIEMAP`` reports the data clusters of a regular file
+through the cluster containing its last byte. Adjacent physical clusters
+are returned as one extent. The driver supports ``FIEMAP_FLAG_SYNC`` and
+count-only queries. Extent offsets and lengths are in bytes, and physical
+offsets are relative to the mounted block device.
+
+``FS_IOC_GETFSMAP`` accepts a file or directory descriptor on the volume.
+It reports the space before the data area as ``FMR_OWN_METADATA``, free
+cluster runs as ``FMR_OWN_FREE``, and allocated or unusable cluster runs as
+``FMR_OWN_UNKNOWN``. Select the range by device and physical offset. The
+low key starts at or after its offset, rounded up to a cluster in the data
+area. The high key includes the cluster containing its offset. A zero
+record count returns the number of records. A call returns up to 256
+records. Use ``fsmap_advance()`` to continue until ``FMR_OF_LAST`` or an
+empty result. Each query describes allocation at the time of the scan.
+
+``FAT_IOCTL_MOVE_CLUSTERS`` takes a pointer to ``struct fat_move_clusters``
+on a writable regular file descriptor and requires ``CAP_SYS_ADMIN``.
+``file_cluster`` is a zero-based cluster offset in the file, and
+``dest_cluster`` is the destination cluster number in the FAT. To compute
+the latter from a free run, subtract the byte offset of the data area,
+divide by the cluster size, and add two. The initial metadata record in a
+whole-volume GETFSMAP query ends at the data area, and ``statfs().f_bsize``
+gives the cluster size. ``count`` must be from 1 to
+``FAT_MOVE_MAX_CLUSTERS`` (64) and ``flags`` must be zero.
+
+The source range must lie within the file's size rounded up to a cluster.
+The entire contiguous destination run must be free at the start of the
+operation. An occupied destination returns ``ENOSPC`` before any cluster
+is moved. The driver retains the allocation, mount and recovery checks
+described above, including the requirement for a valid FSInfo sector with
+zeroed reserved bytes. The batch limit bounds the number of transactions.
+Volume validation and flushing still pause I/O and can take time on a
+large volume.
+
+The ioctl returns zero after the whole batch is durable. A write error,
+signal or power loss can leave a prefix of the range moved. After
+recovering any pending record as described above, use FIEMAP to identify
+the remaining range and GETFSMAP to select or recheck its destination.
+
+
 LIMITATION
 ==========
 

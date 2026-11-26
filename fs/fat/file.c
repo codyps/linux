@@ -17,6 +17,7 @@
 #include <linux/fsnotify.h>
 #include <linux/security.h>
 #include <linux/falloc.h>
+#include <linux/fsmap.h>
 #include <linux/fileattr.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
@@ -168,6 +169,7 @@ long fat_generic_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct inode *inode = file_inode(filp);
 	u32 __user *user_attr = (u32 __user *)arg;
+	struct fat_move_clusters move;
 
 	switch (cmd) {
 	case FAT_IOCTL_GET_ATTRIBUTES:
@@ -196,6 +198,12 @@ long fat_generic_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		return 0;
 	}
+	case FS_IOC_GETFSMAP:
+		return fat_getfsmap(inode->i_sb, (void __user *)arg);
+	case FAT_IOCTL_MOVE_CLUSTERS:
+		if (copy_from_user(&move, (void __user *)arg, sizeof(move)))
+			return -EFAULT;
+		return fat_move_file(filp, &move);
 	default:
 		return -ENOTTY;	/* Inappropriate ioctl for device */
 	}
@@ -861,6 +869,7 @@ EXPORT_SYMBOL_GPL(fat_setattr);
 
 const struct inode_operations fat_file_inode_operations = {
 	.setattr	= fat_setattr,
+	.fiemap		= fat_fiemap,
 	.getattr	= fat_getattr,
 	.fileattr_get	= fat_fileattr_get,
 	.update_time	= fat_update_time,

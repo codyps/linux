@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <linux/fiemap.h>
+#include <linux/fsmap.h>
 #include <linux/falloc.h>
 #include <linux/msdos_fs.h>
 #include <sched.h>
@@ -971,6 +973,217 @@ TEST_F(fat_shrink, relocate_corrupt_redo_rejected)
 	ASSERT_EQ(0, fsync(self->device_fd));
 	ASSERT_EQ(-1, mount(self->device, self->mountpoint, "vfat", 0, NULL));
 	ASSERT_EQ(EUCLEAN, errno);
+}
+
+static void expect_free_run(struct __test_metadata *_metadata, int dir,
+			    uint64_t offset, uint64_t length)
+{
+	struct fsmap_head *map = calloc(1, fsmap_sizeof(1));
+	unsigned int pages = 0;
+	bool found = false;
+
+	ASSERT_NE(NULL, map);
+	map->fmh_keys[1].fmr_device = UINT32_MAX;
+	ASSERT_EQ(0, ioctl(dir, FS_IOC_GETFSMAP, map));
+	ASSERT_GT(map->fmh_entries, 1);
+	map->fmh_count = 1;
+	do {
+		struct fsmap *rec = &map->fmh_recs[0];
+
+		ASSERT_LT(pages++, 32);
+		ASSERT_EQ(0, ioctl(dir, FS_IOC_GETFSMAP, map));
+		ASSERT_EQ(1, map->fmh_entries);
+		ASSERT_EQ(FMH_OF_DEV_T, map->fmh_oflags);
+		ASSERT_TRUE(rec->fmr_flags & FMR_OF_SPECIAL_OWNER);
+		if (rec->fmr_owner == FMR_OWN_FREE && rec->fmr_physical <= offset &&
+		    rec->fmr_physical + rec->fmr_length >= offset + length)
+			found = true;
+		fsmap_advance(map);
+	} while (!(map->fmh_recs[0].fmr_flags & FMR_OF_LAST));
+	ASSERT_TRUE(found);
+	free(map);
+}
+
+TEST_F(fat_shrink, defrag_maps_and_moves)
+{
+	struct fat_move_clusters move = { .file_cluster = 1, .dest_cluster = 128, .count = 2 };
+	struct fiemap *map = calloc(1, sizeof(*map) + 4 * sizeof(struct fiemap_extent));
+	uint64_t data_start = (uint64_t)self->data_start * 512;
+	uint64_t destination = data_start + (move.dest_cluster - 2) * 512;
+	char data[2048], got[sizeof(data)], *mapped;
+	struct statfs before, after;
+	uint64_t original;
+	int fd;
+
+	ASSERT_NE(NULL, map);
+	mount_volume(_metadata, self, 0);
+	fd = openat(self->mount_fd, "defrag long filename", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	for (unsigned int i = 0; i < sizeof(data); i++)
+		data[i] = (i >> 9) + 1;
+	ASSERT_EQ(sizeof(data), write(fd, data, sizeof(data)));
+	ASSERT_EQ(0, fstatfs(fd, &before));
+	mapped = mmap(NULL, sizeof(data), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ASSERT_NE(MAP_FAILED, mapped);
+	ASSERT_EQ(0, memcmp(mapped, data, sizeof(data)));
+
+	map->fm_length = UINT64_MAX;
+	map->fm_flags = FIEMAP_FLAG_SYNC;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(1, map->fm_mapped_extents);
+	map->fm_extent_count = 4;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(1, map->fm_mapped_extents);
+	ASSERT_EQ(sizeof(data), map->fm_extents[0].fe_length);
+	original = map->fm_extents[0].fe_physical;
+	expect_free_run(_metadata, self->mount_fd, destination, 1024);
+
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(0, memcmp(mapped, data, sizeof(data)));
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(3, map->fm_mapped_extents);
+	ASSERT_EQ(original, map->fm_extents[0].fe_physical);
+	ASSERT_EQ(512, map->fm_extents[1].fe_logical);
+	ASSERT_EQ(destination, map->fm_extents[1].fe_physical);
+	ASSERT_EQ(1024, map->fm_extents[1].fe_length);
+	ASSERT_EQ(original + 1536, map->fm_extents[2].fe_physical);
+	ASSERT_TRUE(map->fm_extents[2].fe_flags & FIEMAP_EXTENT_LAST);
+	map->fm_extent_count = 1;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(1, map->fm_mapped_extents);
+	ASSERT_FALSE(map->fm_extents[0].fe_flags & FIEMAP_EXTENT_LAST);
+	map->fm_start = 513;
+	map->fm_length = 1;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(1, map->fm_mapped_extents);
+	ASSERT_EQ(512, map->fm_extents[0].fe_logical);
+	ASSERT_EQ(destination, map->fm_extents[0].fe_physical);
+	map->fm_extent_count = 0;
+	map->fm_start = 0;
+	map->fm_length = UINT64_MAX;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(3, map->fm_mapped_extents);
+	expect_free_run(_metadata, self->mount_fd, original + 512, 1024);
+	ASSERT_EQ(0, fstatfs(fd, &after));
+	ASSERT_EQ(before.f_bfree, after.f_bfree);
+	ASSERT_EQ(before.f_blocks, after.f_blocks);
+
+	/* Move the head below a previously moved range. */
+	move = (struct fat_move_clusters) { .dest_cluster = (original - data_start) / 512 + 3,
+					   .count = 1 };
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	mapped[0] = 0x4f;
+	data[0] = 0x4f;
+	ASSERT_EQ(0, msync(mapped, sizeof(data), MS_SYNC));
+	ASSERT_EQ(sizeof(got), pread(fd, got, sizeof(got), 0));
+	ASSERT_EQ(0, memcmp(data, got, sizeof(data)));
+	ASSERT_EQ(0, munmap(mapped, sizeof(data)));
+	free(map);
+	close(fd);
+}
+
+TEST_F(fat_shrink, defrag_rejects_bad_requests)
+{
+	struct fat_move_clusters move = { .dest_cluster = 128, .count = 2 };
+	char data[1024] = { 'x' }, got[sizeof(data)];
+	struct fiemap map = { .fm_length = UINT64_MAX, .fm_flags = FIEMAP_FLAG_XATTR };
+	int fd, other;
+
+	mount_volume(_metadata, self, 0);
+	fd = openat(self->mount_fd, "source", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(sizeof(data), write(fd, data, sizeof(data)));
+	ASSERT_EQ(-1, ioctl(fd, FS_IOC_FIEMAP, &map));
+	ASSERT_EQ(EBADR, errno);
+	move.flags = 1;
+	ASSERT_EQ(-1, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(EINVAL, errno);
+	move.flags = 0;
+	move.count = FAT_MOVE_MAX_CLUSTERS + 1;
+	ASSERT_EQ(-1, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(E2BIG, errno);
+	move.count = 2;
+	move.file_cluster = 1;
+	ASSERT_EQ(-1, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(EINVAL, errno);
+	move.file_cluster = 0;
+	move.dest_cluster = self->max_cluster - 1;
+	ASSERT_EQ(-1, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(EINVAL, errno);
+	move.dest_cluster = le32toh(self->boot.fat32.root_cluster) - 1;
+	ASSERT_EQ(-1, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(EINVAL, errno);
+	move.dest_cluster++;
+	ASSERT_EQ(-1, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(ENOSPC, errno);
+	other = openat(self->mount_fd, "source", O_RDONLY);
+	ASSERT_LE(0, other);
+	ASSERT_EQ(-1, ioctl(other, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(EBADF, errno);
+	close(other);
+	ASSERT_EQ(-1, ioctl(self->mount_fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(EINVAL, errno);
+	ASSERT_EQ(sizeof(got), pread(fd, got, sizeof(got), 0));
+	ASSERT_EQ(0, memcmp(data, got, sizeof(data)));
+	close(fd);
+}
+
+TEST_F(fat_shrink, defrag_max_batch_large_sectors)
+{
+	struct fat_move_clusters move = { .dest_cluster = 512, .count = FAT_MOVE_MAX_CLUSTERS };
+	struct fat_boot_sector boot;
+	struct fiemap *map = calloc(1, sizeof(*map) + move.count * sizeof(struct fiemap_extent));
+	size_t bytes = FAT_MOVE_MAX_CLUSTERS * 4096;
+	char *data = malloc(bytes), *got = malloc(bytes);
+	uint64_t data_start, destination;
+	char cmd[160];
+	int fd, keeper;
+
+	ASSERT_NE(NULL, map);
+	ASSERT_NE(NULL, data);
+	ASSERT_NE(NULL, got);
+	ASSERT_EQ(0, ftruncate(self->image_fd, 512ULL << 20));
+	ASSERT_EQ(0, ioctl(self->device_fd, LOOP_SET_CAPACITY, 0));
+	snprintf(cmd, sizeof(cmd),
+		 "mkfs.fat -F 32 -s 1 -S 4096 %s >/dev/null 2>&1", self->device);
+	ASSERT_EQ(0, system(cmd));
+	ASSERT_EQ(sizeof(boot), pread(self->device_fd, &boot, sizeof(boot), 0));
+	data_start = le16toh(boot.reserved) + boot.fats * le32toh(boot.fat32.length);
+	destination = (data_start + move.dest_cluster - 2) * 4096;
+
+	mount_volume(_metadata, self, 0);
+	fd = openat(self->mount_fd, "batch", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	keeper = openat(self->mount_fd, "keeper", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, keeper);
+	for (unsigned int i = 0; i < move.count; i++) {
+		char *cluster = data + i * 4096;
+
+		memset(cluster, i + 1, 4096);
+		ASSERT_EQ(4096, write(fd, cluster, 4096));
+		ASSERT_EQ(4096, write(keeper, cluster, 4096));
+	}
+	map->fm_extent_count = move.count;
+	map->fm_length = UINT64_MAX;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(move.count, map->fm_mapped_extents);
+	expect_free_run(_metadata, self->mount_fd, destination, bytes);
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	map->fm_extent_count = 1;
+	ASSERT_EQ(0, ioctl(fd, FS_IOC_FIEMAP, map));
+	ASSERT_EQ(1, map->fm_mapped_extents);
+	ASSERT_EQ(destination, map->fm_extents[0].fe_physical);
+	ASSERT_EQ(bytes, map->fm_extents[0].fe_length);
+	ASSERT_TRUE(map->fm_extents[0].fe_flags & FIEMAP_EXTENT_LAST);
+	ASSERT_EQ(bytes, pread(fd, got, bytes, 0));
+	ASSERT_EQ(0, memcmp(data, got, bytes));
+	ASSERT_EQ(bytes, pread(keeper, got, bytes, 0));
+	ASSERT_EQ(0, memcmp(data, got, bytes));
+	close(keeper);
+	close(fd);
+	free(got);
+	free(data);
+	free(map);
 }
 
 TEST_HARNESS_MAIN

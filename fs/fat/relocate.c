@@ -99,6 +99,10 @@ static void fat_move_free_state(struct fat_move_state *st)
 
 void fat_move_unlock(struct fat_move_ctx *ctx)
 {
+	if (ctx->target && ctx->nr_locked) {
+		inode_unlock(ctx->target);
+		ctx->nr_locked = 0;
+	}
 	while (ctx->nr_locked)
 		inode_unlock(ctx->inodes[--ctx->nr_locked]);
 }
@@ -377,6 +381,8 @@ static void fat_move_update_inodes(struct super_block *sb,
 	unsigned int i;
 
 	for (i = 0; i < ctx->nr_inodes; i++) {
+		if (ctx->target && ctx->inodes[i] != ctx->target)
+			continue;
 		mi = MSDOS_I(ctx->inodes[i]);
 		pos = mi->i_pos;
 		fat_detach(ctx->inodes[i]);
@@ -482,13 +488,39 @@ static int fat_move_copy(struct super_block *sb, u32 source, u32 destination)
 	return blkdev_issue_flush(sb->s_bdev);
 }
 
+static int fat_move_invalidate_inode(struct inode *inode)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct folio_batch fbatch;
+	pgoff_t index = 0;
+	unsigned int i;
+	int err = 0;
+
+	if (IS_SWAPFILE(inode))
+		return -EBUSY;
+	inode_dio_wait(inode);
+	filemap_invalidate_lock(mapping);
+	unmap_mapping_range(mapping, 0, 0, 0);
+	folio_batch_init(&fbatch);
+	while (filemap_get_folios(mapping, &index, (pgoff_t)-1, &fbatch)) {
+		for (i = 0; i < folio_batch_count(&fbatch); i++)
+			if (folio_maybe_dma_pinned(fbatch.folios[i]))
+				err = -EBUSY;
+		folio_batch_release(&fbatch);
+		if (err)
+			break;
+	}
+	if (!err)
+		err = invalidate_inode_pages2(mapping);
+	filemap_invalidate_unlock(mapping);
+	return err;
+}
+
 static int fat_move_pin(struct super_block *sb, struct fat_move_ctx *ctx)
 {
 	struct inode *inode;
-	struct folio_batch fbatch;
-	pgoff_t index;
 	u32 count = 0;
-	unsigned int i, pass;
+	unsigned int pass;
 	int err;
 
 	spin_lock(&sb->s_inode_list_lock);
@@ -515,34 +547,20 @@ static int fat_move_pin(struct super_block *sb, struct fat_move_ctx *ctx)
 			ctx->nr_regular = ctx->nr_inodes;
 	}
 	spin_unlock(&sb->s_inode_list_lock);
+	if (ctx->target) {
+		if (!inode_trylock(ctx->target))
+			return -EBUSY;
+		ctx->nr_locked = 1;
+		return fat_move_invalidate_inode(ctx->target);
+	}
 	for (count = 0; count < ctx->nr_regular; count++) {
 		inode = ctx->inodes[count];
 		if (!inode_trylock(inode))
 			return -EBUSY;
 		ctx->nr_locked++;
-		if (IS_SWAPFILE(inode))
-			return -EBUSY;
-		inode_dio_wait(inode);
-		if (S_ISREG(inode->i_mode)) {
-			filemap_invalidate_lock(inode->i_mapping);
-			unmap_mapping_range(inode->i_mapping, 0, 0, 0);
-			folio_batch_init(&fbatch);
-			index = 0;
-			err = 0;
-			while (filemap_get_folios(inode->i_mapping, &index, (pgoff_t)-1, &fbatch)) {
-				for (i = 0; i < folio_batch_count(&fbatch); i++)
-					if (folio_maybe_dma_pinned(fbatch.folios[i]))
-						err = -EBUSY;
-				folio_batch_release(&fbatch);
-				if (err)
-					break;
-			}
-			if (!err)
-				err = invalidate_inode_pages2(inode->i_mapping);
-			filemap_invalidate_unlock(inode->i_mapping);
-			if (err)
-				return err;
-		}
+		err = fat_move_invalidate_inode(inode);
+		if (err)
+			return err;
 	}
 	return 0;
 }
@@ -559,23 +577,28 @@ static int fat_move_invalidate_hints(struct super_block *sb)
 	return err ?: blkdev_issue_flush(sb->s_bdev);
 }
 
-int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ctx)
+static int fat_move_prepare(struct super_block *sb, struct fat_move_ctx *ctx)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	struct fat_move_state *st;
-	struct fat_move_record rec;
 	struct buffer_head *bh;
 	struct fat_boot_fsinfo *info;
-	u32 c, next, destination = FAT_START_ENT, tail = 0, available = 0, i;
-	int err, retry;
+	u32 c, next, i;
+	int err;
 
 	if (!sbi->options.isvfat || sbi->options.nfs)
 		return -EOPNOTSUPP;
+	if (!sbi->fsinfo_sector || sbi->fsinfo_sector >= sbi->fat_start)
+		return -EUCLEAN;
 	bh = sb_bread(sb, sbi->fsinfo_sector);
 	if (!bh)
 		return -EIO;
 	info = (void *)bh->b_data;
-	err = memchr_inv(info->reserved1, 0, sizeof(info->reserved1)) ? -EOPNOTSUPP : 0;
+	if (!IS_FSINFO(info))
+		err = -EUCLEAN;
+	else
+		err = memchr_inv(info->reserved1, 0, sizeof(info->reserved1)) ?
+			-EOPNOTSUPP : 0;
 	brelse(bh);
 	if (err)
 		return err;
@@ -588,21 +611,12 @@ int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ct
 	ctx->state = st;
 	for (c = FAT_START_ENT; c < sbi->max_cluster; c++) {
 		next = st->fat[c];
-		if (c < limit && !next)
-			available++;
-		if (c >= limit && next) {
-			if (next == BAD_FAT32)
-				return -EBUSY;
-			tail++;
-		}
 		if (fat_move_data(sbi, next)) {
 			if (st->prev[next])
 				return -EUCLEAN;
 			st->prev[next] = c;
 		}
 	}
-	if (tail > available)
-		return -ENOSPC;
 	err = fat_move_mark_chain(sb, st, sbi->root_cluster, 0);
 	if (!err)
 		err = fat_move_queue(st, sbi->root_cluster);
@@ -620,6 +634,77 @@ int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ct
 	for (c = FAT_START_ENT; c < sbi->max_cluster; c++)
 		if (st->fat[c] && st->fat[c] != BAD_FAT32 && !test_bit(c, st->seen))
 			return -EUCLEAN;
+	return 0;
+}
+
+static int fat_move_one(struct super_block *sb, struct fat_move_ctx *ctx,
+			u32 source, u32 destination)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_state *st = ctx->state;
+	struct fat_move_record rec;
+	int err, retry;
+
+	err = fat_move_copy(sb, source, destination);
+	if (err)
+		return err;
+	memset(&rec, 0, sizeof(rec));
+	memcpy(rec.magic, "FATMOV01", sizeof(rec.magic));
+	rec.source = cpu_to_le32(source);
+	rec.destination = cpu_to_le32(destination);
+	rec.next = cpu_to_le32(st->fat[source]);
+	rec.predecessor = cpu_to_le32(st->prev[source]);
+	rec.max_cluster = cpu_to_le32(sbi->max_cluster);
+	rec.data_start = cpu_to_le32(sbi->data_start);
+	rec.sec_per_clus = cpu_to_le32(sbi->sec_per_clus);
+	rec.root = cpu_to_le32(sbi->root_cluster);
+	rec.crc = cpu_to_le32(crc32_le(~0U, (void *)&rec, offsetof(typeof(rec), crc)));
+	err = fat_move_log(sb, &rec);
+	if (!err)
+		err = fat_move_apply(sb, st, &rec, false);
+	if (!err) {
+		fat_move_update_inodes(sb, ctx, source, destination);
+		err = fat_move_log(sb, NULL);
+	}
+	if (err) {
+		/* A reported EIO may have persisted the intent or pointer. */
+		retry = fat_move_log(sb, &rec);
+		if (!retry)
+			retry = fat_move_apply(sb, st, &rec, false);
+		if (!retry) {
+			fat_move_update_inodes(sb, ctx, source, destination);
+			retry = fat_move_log(sb, NULL);
+		}
+		if (retry)
+			WRITE_ONCE(sbi->relocate_failed, true);
+		return err;
+	}
+	return 0;
+}
+
+int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ctx)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_state *st;
+	u32 c, next, destination = FAT_START_ENT, tail = 0, available = 0;
+	int err;
+
+	err = fat_move_prepare(sb, ctx);
+	if (err)
+		return err;
+	st = ctx->state;
+	for (c = FAT_START_ENT; c < sbi->max_cluster; c++) {
+		next = st->fat[c];
+		if (c < limit && !next)
+			available++;
+		if (c >= limit && next) {
+			if (next == BAD_FAT32)
+				return -EBUSY;
+			tail++;
+		}
+	}
+	if (tail > available)
+		return -ENOSPC;
 	if (!tail)
 		return 0;
 	err = fat_move_invalidate_hints(sb);
@@ -634,41 +719,73 @@ int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ct
 			destination++;
 		if (destination >= limit)
 			return -ENOSPC;
-		err = fat_move_copy(sb, c, destination);
+		err = fat_move_one(sb, ctx, c, destination);
 		if (err)
 			return err;
-		memset(&rec, 0, sizeof(rec));
-		memcpy(rec.magic, "FATMOV01", sizeof(rec.magic));
-		rec.source = cpu_to_le32(c);
-		rec.destination = cpu_to_le32(destination);
-		rec.next = cpu_to_le32(st->fat[c]);
-		rec.predecessor = cpu_to_le32(st->prev[c]);
-		rec.max_cluster = cpu_to_le32(sbi->max_cluster);
-		rec.data_start = cpu_to_le32(sbi->data_start);
-		rec.sec_per_clus = cpu_to_le32(sbi->sec_per_clus);
-		rec.root = cpu_to_le32(sbi->root_cluster);
-		rec.crc = cpu_to_le32(crc32_le(~0U, (void *)&rec, offsetof(typeof(rec), crc)));
-		err = fat_move_log(sb, &rec);
-		if (!err)
-			err = fat_move_apply(sb, st, &rec, false);
-		if (!err) {
-			fat_move_update_inodes(sb, ctx, c, destination);
-			err = fat_move_log(sb, NULL);
-		}
-		if (err) {
-			/* A reported EIO may have persisted the intent or pointer. */
-			retry = fat_move_log(sb, &rec);
-			if (!retry)
-				retry = fat_move_apply(sb, st, &rec, false);
-			if (!retry) {
-				fat_move_update_inodes(sb, ctx, c, destination);
-				retry = fat_move_log(sb, NULL);
-			}
-			if (retry)
-				WRITE_ONCE(sbi->relocate_failed, true);
-			return err;
-		}
 		cond_resched();
+	}
+	return 0;
+}
+
+int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
+		      struct fat_move_ctx *ctx)
+{
+	struct super_block *sb = inode->i_sb;
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_state *st;
+	struct fat_boot_sector *boot;
+	struct buffer_head *bh;
+	u64 clusters;
+	u32 i, source, next, first, dest = move->dest_cluster;
+	int err;
+
+	/* A failed shrink can leave the mounted limit different from the BPB. */
+	if (sbi->shrink_pending)
+		return -EBUSY;
+	if (!fat_valid_entry(sbi, dest) || move->count > sbi->max_cluster - dest)
+		return -EINVAL;
+	clusters = DIV_ROUND_UP_ULL(i_size_read(inode), sbi->cluster_size);
+	if (move->file_cluster >= clusters || move->count > clusters - move->file_cluster)
+		return -EINVAL;
+	bh = sb_bread(sb, 0);
+	if (!bh)
+		return -EIO;
+	boot = (void *)bh->b_data;
+	err = le16_to_cpu(boot->fat32.flags) & 0x80 ? -EOPNOTSUPP : 0;
+	brelse(bh);
+	if (err)
+		return err;
+	err = fat_move_prepare(sb, ctx);
+	if (err)
+		return err;
+	st = ctx->state;
+	for (i = 0; i < move->count; i++)
+		if (st->fat[dest + i])
+			return -ENOSPC;
+
+	next = MSDOS_I(inode)->i_start;
+	for (i = 0; i < move->file_cluster; i++) {
+		if (!fat_move_data(sbi, next))
+			return -EUCLEAN;
+		next = st->fat[next];
+	}
+	first = next;
+	for (i = 0; i < move->count; i++) {
+		if (!fat_move_data(sbi, next) || !st->fat[next])
+			return -EUCLEAN;
+		next = st->fat[next];
+	}
+
+	source = first;
+	/* Each completed move replaces one allocated cluster with another. */
+	for (i = 0; i < move->count; i++) {
+		if (fatal_signal_pending(current))
+			return -ERESTARTSYS;
+		next = st->fat[source];
+		err = fat_move_one(sb, ctx, source, dest + i);
+		if (err)
+			return err;
+		source = next;
 	}
 	return 0;
 }

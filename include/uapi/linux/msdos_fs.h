@@ -106,6 +106,8 @@ struct __fat_dirent {
 #define FAT_IOCTL_GET_VOLUME_ID		_IOR('r', 0x13, __u32)
 #define FAT_IOCTL_CHANGE_VOLUME		_IOW('r', 0x14, struct fat_volume_change)
 #define FAT_IOCTL_GET_VOLUME_GEOMETRY	_IOR('r', 0x18, struct fat_volume_geometry)
+#define FAT_IOCTL_MOVE_CLUSTERS		_IOW('r', 0x16, struct fat_move_clusters)
+#define FAT_MOVE_MAX_CLUSTERS		64
 
 /* Allow an end shrink to evacuate allocated tail clusters. */
 #define FAT_VOLUME_CHANGE_RELOCATE_TAIL	(1ULL << 0)
@@ -122,6 +124,13 @@ struct fat_volume_change {
 struct fat_volume_geometry {
 	__u64 start;
 	__u64 size;
+};
+
+struct fat_move_clusters {
+	__u32 file_cluster;	/* Zero-based cluster offset in the file */
+	__u32 dest_cluster;	/* FAT cluster number (data starts at 2) */
+	__u32 count;
+	__u32 flags;		/* Must be zero */
 };
 
 struct fat_boot_sector {
