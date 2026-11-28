@@ -26,6 +26,7 @@
 #define IMAGE_SIZE (128ULL << 20)
 #define SHRINK_SIZE (64ULL << 20)
 #define FRONT_START (8ULL << 20)
+#define VOLUME_OFFSET (144ULL << 20)
 
 FIXTURE(shrink_fault) {
 	char dir[64];
@@ -58,6 +59,7 @@ FIXTURE_VARIANT(shrink_fault) {
 	bool defrag;
 	bool interior;
 	bool front;
+	bool volume;
 };
 
 FIXTURE_VARIANT_ADD(shrink_fault, volatile_cache) {};
@@ -83,6 +85,13 @@ FIXTURE_VARIANT_ADD(shrink_fault, front_reverse) {
 };
 
 FIXTURE_VARIANT_ADD(shrink_fault, front_through) { .front = true, .write_through = true };
+
+FIXTURE_VARIANT_ADD(shrink_fault, volume_cache) { .volume = true, .directory = true };
+FIXTURE_VARIANT_ADD(shrink_fault, volume_reverse) {
+	.volume = true, .directory = true, .reverse = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, volume_through) { .volume = true, .write_through = true };
 
 static void stop_disk(struct _test_data_shrink_fault *self)
 {
@@ -173,7 +182,7 @@ FIXTURE_TEARDOWN(shrink_fault)
 static unsigned char expected_byte(struct _test_data_shrink_fault *self, unsigned int offset)
 {
 	if (self->command == FAT_IOCTL_MOVE_CLUSTERS ||
-	    self->change.old_start < self->change.new_start)
+	    self->change.old_start != self->change.new_start)
 		return 0xa5 ^ (offset / 512);
 	return 0xa5;
 }
@@ -223,6 +232,11 @@ static void prepare_tail(struct __test_metadata *_metadata,
 			ASSERT_EQ(0, fsync(self->image_fd));
 		}
 	}
+	if (variant->volume) {
+		self->change.new_size = IMAGE_SIZE;
+		self->change.old_start = variant->reverse ? VOLUME_OFFSET : 0;
+		self->change.new_start = variant->reverse ? 0 : VOLUME_OFFSET;
+	}
 	if (!variant->relocate)
 		return;
 	if (variant->root) {
@@ -261,6 +275,8 @@ static void start_disk(struct __test_metadata *_metadata,
 	char cmd[160], data[8192];
 	int sock[2], ready[2], fd;
 	uint64_t bytes;
+	uint64_t capacity = IMAGE_SIZE + (variant->volume ? VOLUME_OFFSET : 0);
+	bool staged = variant->front || variant->volume;
 
 	ASSERT_EQ(0, ftruncate(self->image_fd, 0));
 	ASSERT_EQ(0, ftruncate(self->image_fd, IMAGE_SIZE));
@@ -269,10 +285,11 @@ static void start_disk(struct __test_metadata *_metadata,
 	ASSERT_EQ(sizeof(self->boot), pread(self->image_fd, &self->boot,
 					    sizeof(self->boot), 0));
 	prepare_tail(_metadata, self, variant);
+	ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
 	memset(self->disk, 0, sizeof(*self->disk));
 	self->disk->write_through = variant->write_through;
 	self->disk->reverse = variant->reverse;
-	self->disk->host_cache = variant->front;
+	self->disk->host_cache = staged;
 	ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sock));
 	ASSERT_EQ(0, pipe(ready));
 	for (int i = 0; i < 16; i++) {
@@ -289,10 +306,10 @@ static void start_disk(struct __test_metadata *_metadata,
 	}
 	ASSERT_TRUE(self->owned);
 	ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_BLKSIZE, 512));
-	ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_SIZE, IMAGE_SIZE));
+	ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_SIZE, capacity));
 	ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_FLAGS,
 			   NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH));
-	ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_TIMEOUT, variant->front ? 30 : 1));
+	ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_TIMEOUT, staged ? 30 : 1));
 	self->server = fork();
 	ASSERT_LE(0, self->server);
 	if (!self->server) {
@@ -300,7 +317,7 @@ static void start_disk(struct __test_metadata *_metadata,
 		close(self->nbd_fd);
 		close(ready[0]);
 		close(ready[1]);
-		fault_serve(sock[1], self->image_fd, IMAGE_SIZE, self->disk);
+		fault_serve(sock[1], self->image_fd, capacity, self->disk);
 	}
 	self->client = fork();
 	ASSERT_LE(0, self->client);
@@ -322,11 +339,11 @@ static void start_disk(struct __test_metadata *_metadata,
 	/* NBD_DO_IT publishes capacity after starting its receive workers. */
 	for (int i = 0; i < 5000; i++) {
 		ASSERT_EQ(0, ioctl(self->nbd_fd, BLKGETSIZE64, &bytes));
-		if (bytes == IMAGE_SIZE)
+		if (bytes == capacity)
 			break;
 		poll(NULL, 0, 1);
 	}
-	ASSERT_EQ(IMAGE_SIZE, bytes);
+	ASSERT_EQ(capacity, bytes);
 	ASSERT_EQ(0, mount(self->nbd, self->mountpoint, "vfat", 0, "usefree"));
 	self->mounted = true;
 	self->mount_fd = open(self->mountpoint, O_RDONLY | O_DIRECTORY);
@@ -344,6 +361,15 @@ static void start_disk(struct __test_metadata *_metadata,
 	close(fd);
 	ASSERT_EQ(0, syncfs(self->mount_fd));
 	ASSERT_EQ(0, fsync(self->nbd_fd));
+	if (self->change.old_start) {
+		struct fat_volume_change setup = {
+			.old_size = IMAGE_SIZE,
+			.new_start = self->change.old_start,
+			.new_size = IMAGE_SIZE,
+		};
+
+		ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_CHANGE_VOLUME, &setup));
+	}
 }
 
 static unsigned int count_free(struct __test_metadata *_metadata,
@@ -413,30 +439,33 @@ static void recover_disk(struct __test_metadata *_metadata,
 	struct fat_volume_geometry geometry;
 	char device[32], data[8192], cmd[256];
 	struct statfs stat;
-	uint64_t size = SHRINK_SIZE, start = 0;
-	struct loop_info64 loop = { .lo_offset = FRONT_START };
+	uint64_t size = SHRINK_SIZE, start = 0, expected_start = 0;
+	struct loop_info64 loop = {};
 	unsigned int free;
 	bool defrag = self->command == FAT_IOCTL_MOVE_CLUSTERS;
-	bool front = self->change.old_start < self->change.new_start;
+	bool moved = self->change.old_start != self->change.new_start;
+	bool front = moved && self->change.old_size != self->change.new_size;
 	int fd, check_fd;
 
-	if (defrag)
+	if (defrag || moved)
 		size = IMAGE_SIZE;
 	if (front)
 		size = IMAGE_SIZE - FRONT_START;
+	if (moved)
+		expected_start = committed ? self->change.new_start : self->change.old_start;
 	stop_disk(self);
-	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot), 0));
-	if (!front || !committed)
-		ASSERT_TRUE(le32toh(boot.total_sect) == IMAGE_SIZE / 512 ||
-			    le32toh(boot.total_sect) == SHRINK_SIZE / 512);
+	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot), expected_start));
+	ASSERT_TRUE(le32toh(boot.total_sect) == IMAGE_SIZE / 512 ||
+		    le32toh(boot.total_sect) == size / 512);
 	self->loop = loop_bind(self->image_fd);
 	ASSERT_LE(0, self->loop);
 	snprintf(device, sizeof(device), "/dev/loop%d", self->loop);
-	if (!front || !committed) {
+	{
 		struct fat_boot_fsinfo info;
+		uint64_t info_offset = expected_start + le16toh(boot.fat32.info_sector) * 512;
 
 		ASSERT_EQ(sizeof(info), pread(self->image_fd, &info, sizeof(info),
-					      le16toh(boot.fat32.info_sector) * 512));
+					      info_offset));
 		if (!memcmp(info.reserved1, "FATMOV01", 8)) {
 			ASSERT_EQ(-1, mount(device, self->mountpoint, "vfat",
 					    MS_RDONLY, "usefree"));
@@ -448,7 +477,7 @@ static void recover_disk(struct __test_metadata *_metadata,
 	self->mount_fd = open(self->mountpoint, O_RDONLY | O_DIRECTORY);
 	ASSERT_LE(0, self->mount_fd);
 	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
-	ASSERT_EQ(committed ? FRONT_START : 0, geometry.start);
+	ASSERT_EQ(expected_start, geometry.start);
 	start = geometry.start;
 	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot), start));
 	ASSERT_EQ((uint64_t)le32toh(boot.total_sect) * 512, geometry.size);
@@ -477,8 +506,8 @@ static void recover_disk(struct __test_metadata *_metadata,
 			for (unsigned int i = 0; i < sizeof(data); i++)
 				ASSERT_EQ(expected_byte(self, i), (unsigned char)data[i]);
 		}
-	} else if (front) {
-		ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_CHANGE_VOLUME, &self->change));
+	} else if (moved) {
+		ASSERT_EQ(0, run_operation(self, fd));
 		ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
 		ASSERT_EQ(self->change.new_start, geometry.start);
 		ASSERT_EQ(size, geometry.size);
@@ -494,7 +523,7 @@ static void recover_disk(struct __test_metadata *_metadata,
 	self->mount_fd = -1;
 	ASSERT_EQ(0, umount(self->mountpoint));
 	self->mounted = false;
-	if (!front) {
+	if (!moved) {
 		loop_clear(self->loop);
 		self->loop = -1;
 	}
@@ -503,7 +532,7 @@ static void recover_disk(struct __test_metadata *_metadata,
 	ASSERT_EQ(sizeof(backup), pread(self->image_fd, &backup, sizeof(backup),
 					start + le16toh(boot.fat32.backup_boot) * 512));
 	ASSERT_EQ(boot.total_sect, backup.total_sect);
-	if (!front)
+	if (!moved)
 		ASSERT_EQ(0, ftruncate(self->image_fd, size));
 	/*
 	 * FAT deliberately retains a preexisting dirty mount bit. Acknowledge
@@ -514,16 +543,18 @@ static void recover_disk(struct __test_metadata *_metadata,
 	ASSERT_EQ(1, pwrite(self->image_fd, &boot.fat32.state, 1,
 			    start + offsetof(struct fat_boot_sector, fat32.state)));
 	ASSERT_EQ(0, fsync(self->image_fd));
-	if (front) {
+	if (moved) {
+		loop.lo_offset = start;
+		loop.lo_sizelimit = size;
 		check_fd = open(device, O_RDWR);
 		ASSERT_LE(0, check_fd);
 		ASSERT_EQ(0, ioctl(check_fd, LOOP_SET_STATUS64, &loop));
 		close(check_fd);
 	}
 	snprintf(cmd, sizeof(cmd), "fsck.fat -n %s >%s/fsck.log 2>&1",
-		 front ? device : self->image, self->dir);
+		 moved ? device : self->image, self->dir);
 	ASSERT_EQ(0, system(cmd));
-	if (front) {
+	if (moved) {
 		loop_clear(self->loop);
 		self->loop = -1;
 	}
@@ -546,6 +577,7 @@ static void run_faults(struct __test_metadata *_metadata,
 	bool flush = mode == FLUSH_ERROR || mode == FLUSH_ERROR_AFTER ||
 		mode == PERSISTENT_FLUSH_ERROR || mode == FLUSH_ERROR_CRASH;
 	bool persistent = mode == PERSISTENT_WRITE_ERROR || mode == PERSISTENT_FLUSH_ERROR;
+	bool staged = variant->front || variant->volume;
 
 	/* Discover the operation's I/O boundaries; never depend on fixed counts. */
 	start_disk(_metadata, self, variant);
@@ -573,11 +605,11 @@ static void run_faults(struct __test_metadata *_metadata,
 		/* The staged FAT can span thousands of sectors. Sample it, but
 		 * exercise each flush and the writes around publication.
 		 */
-		if (variant->front && !flush && step > 16 && step + 3 < limit &&
+		if (staged && !flush && step > 16 && step + 3 < limit &&
 		    step + metadata != limit && step + metadata + 1 != limit &&
 		    step != limit / 4 && step != limit / 2 && step != 3 * limit / 4)
 			continue;
-		if (variant->front) {
+		if (staged) {
 			if (mode == POWER_CUT)
 				committed = step + 1 >= limit;
 			else if (step == limit)
@@ -589,7 +621,7 @@ static void run_faults(struct __test_metadata *_metadata,
 		start_disk(_metadata, self, variant);
 		live_fd = openat(self->mount_fd, self->data_path, O_RDWR);
 		ASSERT_LE(0, live_fd);
-		if (variant->front && mode == POWER_CUT)
+		if (staged && mode == POWER_CUT)
 			ASSERT_EQ(0, ioctl(self->nbd_fd, NBD_SET_TIMEOUT, 2));
 		self->disk->fail_after = mode == WRITE_ERROR_AFTER || mode == FLUSH_ERROR_AFTER;
 		self->disk->persistent = persistent;
@@ -604,7 +636,7 @@ static void run_faults(struct __test_metadata *_metadata,
 		ASSERT_EQ(-1, run_operation(self, live_fd));
 		ASSERT_EQ(EIO, errno);
 		ASSERT_EQ(1, atomic_load(&self->disk->hit));
-		if (persistent || (variant->front && mode != POWER_CUT)) {
+		if (persistent || (staged && mode != POWER_CUT)) {
 			char got[8192];
 			ssize_t ret = pread(live_fd, got, sizeof(got), 0);
 
@@ -618,7 +650,7 @@ static void run_faults(struct __test_metadata *_metadata,
 			}
 		}
 		close(live_fd);
-		if (!variant->front && mode != POWER_CUT && !persistent &&
+		if (!staged && mode != POWER_CUT && !persistent &&
 		    mode != WRITE_ERROR_CRASH && mode != FLUSH_ERROR_CRASH) {
 			char data[512];
 			int fd, ret;
@@ -669,8 +701,8 @@ TEST_F_TIMEOUT(shrink_fault, power_loss, 600)
 
 TEST_F_TIMEOUT(shrink_fault, persistent_errors, 900)
 {
-	if ((!variant->relocate && !variant->defrag && !variant->front) ||
-	    variant->write_through || variant->reverse || variant->two_tail)
+	if ((!variant->relocate && !variant->defrag && !variant->front && !variant->volume) ||
+	    variant->write_through || (variant->reverse && !variant->volume) || variant->two_tail)
 		SKIP(return, "persistent errors covered by volatile cache variants");
 	run_faults(_metadata, self, variant, WRITE_ERROR_CRASH);
 	run_faults(_metadata, self, variant, FLUSH_ERROR_CRASH);
@@ -678,15 +710,18 @@ TEST_F_TIMEOUT(shrink_fault, persistent_errors, 900)
 	run_faults(_metadata, self, variant, PERSISTENT_FLUSH_ERROR);
 }
 
-TEST_F_TIMEOUT(shrink_fault, front_same_device_remount, 180)
+TEST_F_TIMEOUT(shrink_fault, cutover_same_device_remount, 180)
 {
 	char magic[8], byte;
 	unsigned int flushes;
 	struct fat_volume_geometry geometry;
 	int fd;
 
-	if (!variant->front || variant->reverse || variant->write_through)
-		SKIP(return, "requires the front shrink volatile cache variant");
+	bool front = variant->front && !variant->reverse;
+	bool origin = variant->volume && variant->reverse;
+
+	if ((!front && !origin) || variant->write_through)
+		SKIP(return, "requires front shrink or return to sector zero with volatile cache");
 	start_disk(_metadata, self, variant);
 	atomic_store(&self->disk->armed, 1);
 	ASSERT_EQ(0, run_operation(self, -1));
@@ -718,10 +753,18 @@ TEST_F_TIMEOUT(shrink_fault, front_same_device_remount, 180)
 	ASSERT_EQ(self->change.new_start, geometry.start);
 	ASSERT_EQ(self->change.new_size, geometry.size);
 	ASSERT_EQ(sizeof(magic), pread(self->image_fd, magic, sizeof(magic), 0));
-	ASSERT_NE(0, memcmp(magic, "FATFRN01", sizeof(magic)));
+	ASSERT_EQ(origin, !memcmp(magic, "FATFRN01", sizeof(magic)));
+	/* A writable remount must fail if the selector still cannot be flushed. */
+	atomic_store(&self->disk->armed, 0);
+	self->disk->fail_flush = atomic_load(&self->disk->flushes) + 1;
+	atomic_store(&self->disk->hit, 0);
+	atomic_store(&self->disk->armed, 1);
+	ASSERT_EQ(-1, mount(self->nbd, self->mountpoint, "vfat", MS_REMOUNT, "usefree"));
+	ASSERT_EQ(EIO, errno);
+	ASSERT_EQ(1, atomic_load(&self->disk->hit));
 	ASSERT_EQ(0, mount(self->nbd, self->mountpoint, "vfat", MS_REMOUNT, "usefree"));
 	ASSERT_EQ(sizeof(magic), pread(self->image_fd, magic, sizeof(magic), 0));
-	ASSERT_EQ(0, memcmp(magic, "FATFRN01", sizeof(magic)));
+	ASSERT_EQ(!origin, !memcmp(magic, "FATFRN01", sizeof(magic)));
 	recover_disk(_metadata, self, false, true);
 }
 
@@ -731,7 +774,7 @@ TEST_F_TIMEOUT(shrink_fault, volume_geometry_uncertain, 180)
 	unsigned int flushes;
 
 	if (variant->write_through || variant->reverse || variant->relocate ||
-	    variant->defrag || variant->front)
+	    variant->defrag || variant->front || variant->volume)
 		SKIP(return, "requires an unused-tail shrink with volatile cache");
 	start_disk(_metadata, self, variant);
 	atomic_store(&self->disk->armed, 1);

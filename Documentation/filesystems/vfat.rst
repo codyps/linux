@@ -239,6 +239,7 @@ must be aligned to the filesystem's logical sector size.
 
 * A fixed start with a smaller length shrinks the volume from the end.
 * A later start with a smaller length and a fixed end shrinks from the front.
+* A different start with the same length moves the volume to a disjoint range.
 * Identical geometry is a no-op when it matches the active volume.
 
 Use ``FAT_VOLUME_CHANGE_RELOCATE_TAIL`` to allow evacuation of allocated
@@ -458,6 +459,42 @@ original prefix contains the locator until it is reclaimed. Point foreign
 drivers and FAT repair tools at the rebased device. A further front shrink
 requires rebasing first. Repeating a completed request for the same offset
 on the original device succeeds.
+
+
+Moving a volume without resizing
+--------------------------------
+
+A volume move requires a VFAT mount without the ``nfs`` option. The
+destination must have room for the complete volume. A valid destination
+beyond the end of the device returns ``ENOSPC``.
+
+The caller must arrange for the destination to be unused by other volumes
+or devices. The driver freezes I/O while it copies the reserved region,
+FATs, and allocated clusters to the same relative positions at the new
+start. It preserves cluster numbers, the volume size, and the number of
+free clusters. It updates the hidden-sector count in the boot sectors.
+The contents of unallocated clusters and sectors marked bad in the FAT
+are outside the copy. File descriptors and mappings remain valid after
+cutover.
+
+For a nonzero destination the driver flushes the replacement layout and
+publishes the same sector-zero locator used by front shrink. A move back
+to offset zero instead publishes the ordinary FAT32 boot sector there.
+On formats with logical sectors larger than 512 bytes, the bytes after
+the first 512 are staged before publication. The replacement FSInfo then
+contains ``FATBAS01`` in the last eight bytes of ``reserved1`` (byte
+offset 476). This marker tells the driver to flush the sector-zero
+selector before allowing writes on a later mount or remount. It occupies
+a separate range from the cluster redo record.
+
+Before sector-zero publication the original volume remains the active
+copy. If publication fails, reopen the original device and use
+``FAT_IOCTL_GET_VOLUME_GEOMETRY`` to determine which layout is active. The
+same atomic-sector and flush assumptions as front shrink apply. Unmount
+before changing a partition boundary or switching to a differently offset
+block device. An inactive copy must not be mounted or repaired in parallel.
+Use the block device rebased to the new start with other FAT implementations
+and repair tools.
 
 
 LIMITATION

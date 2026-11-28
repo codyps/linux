@@ -73,6 +73,15 @@ geometry when needed, and runs read-only fsck on the rebased slice. A
 same-device remount test checks that a locator visible after a failed flush
 becomes durable before the volume can resume writes.
 
+Whole-volume move tests check stable capacity, free cluster counts, live
+descriptors, mmap, and file extent offsets across a round trip. They also
+test rebasing, disjoint-range checks, and 4096-byte logical sectors. The
+NBD tests move to a nonzero offset or back to zero with an existing
+locator. They inject write and flush errors and simulate power cuts, verify
+the selected layout and file contents on remount, and run read-only fsck
+on the standalone destination. The same-device test also injects another
+flush error during the read-only to writable remount at zero.
+
 These are deterministic simulated power failures. The model assumes atomic
 512-byte sectors and truthful successful flushes; torn sectors, controller
 firmware failures, and actual electrical power interruption are outside it.

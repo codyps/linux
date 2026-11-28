@@ -868,7 +868,7 @@ int fat_reconfigure(struct fs_context *fc)
 	/* make sure we update state on remount. */
 	new_rdonly = fc->sb_flags & SB_RDONLY;
 	if (new_rdonly != sb_rdonly(sb)) {
-		if (sbi->volume_start && !new_rdonly) {
+		if ((sbi->volume_start || sbi->volume_at_origin) && !new_rdonly) {
 			int err = blkdev_issue_flush(sb->s_bdev);
 
 			if (err)
@@ -1786,6 +1786,7 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 			       le32_to_cpu(fsinfo->signature2),
 			       sbi->fsinfo_sector);
 		} else {
+			sbi->volume_at_origin = fat_has_origin_marker(fsinfo);
 			if (sbi->options.usefree)
 				sbi->free_clus_valid = 1;
 			sbi->free_clusters = le32_to_cpu(fsinfo->free_clusters);
@@ -1919,7 +1920,7 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 	sbi->fsinfo_inode = fsinfo_inode;
 	insert_inode_hash(fsinfo_inode);
 	/* A prior cutover flush may have failed after the locator write. */
-	if (sbi->volume_start && !sb_rdonly(sb)) {
+	if ((sbi->volume_start || sbi->volume_at_origin) && !sb_rdonly(sb)) {
 		error = blkdev_issue_flush(sb->s_bdev);
 		if (error)
 			goto out_fail;

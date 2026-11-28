@@ -71,6 +71,7 @@ struct msdos_sb_info {
 	unsigned int cluster_size;    /* cluster size */
 	unsigned char fats, fat_bits; /* number of FATs, FAT bits (12,16 or 32) */
 	u32 volume_start;             /* boot sector, relative to the device */
+	bool volume_at_origin;        /* sector zero was published by a move */
 	u32 fat_start;
 	unsigned long fat_length;     /* FAT start & length (sec.) */
 	unsigned long dir_start;
@@ -410,6 +411,7 @@ extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg);
 int fat_change_volume(struct file *file, const struct fat_volume_change *change);
 int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
+bool fat_has_origin_marker(const struct fat_boot_fsinfo *info);
 int fat_front_read_locator(struct super_block *sb, const void *data, u64 *start,
 			   u32 *sector_size, u32 *vol_id);
 
@@ -431,6 +433,7 @@ int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ct
 int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
 		      struct fat_move_ctx *ctx);
 int fat_relocate_front(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);
+int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);
 int fat_recover_move(struct super_block *sb);
 void fat_move_unlock(struct fat_move_ctx *ctx);
 void fat_move_release(struct fat_move_ctx *ctx);
