@@ -104,8 +104,12 @@ struct super_operations {
 	/* Stage a durable copy and quiesce readers until finish_partition_move. */
 	int (*stage_partition_move)(struct super_block *sb, struct block_device *whole,
 				    u64 start, void **cookie);
-	/* Fence the frozen filesystem if publication may have failed partway. */
-	void (*finish_partition_move)(struct super_block *sb, void *cookie, bool failed);
+	/* The old start must still resolve to the staged filesystem on success. */
+	int (*stage_partition_front)(struct super_block *sb, u64 start, bool reuse_only,
+				     void **cookie);
+	/* Activate the new mapping or fence the filesystem after an uncertain write. */
+	void (*finish_partition_move)(struct super_block *sb, void *cookie, bool rebased,
+				      bool failed);
 	/* Release the stage's references after thaw. */
 	void (*stage_partition_done)(struct super_block *sb, void *cookie);
 	int (*statfs)(struct dentry *dentry, struct kstatfs *kstatfs);

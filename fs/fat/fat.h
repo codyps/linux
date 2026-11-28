@@ -71,6 +71,7 @@ struct msdos_sb_info {
 	unsigned int cluster_size;    /* cluster size */
 	unsigned char fats, fat_bits; /* number of FATs, FAT bits (12,16 or 32) */
 	u32 volume_start;             /* boot sector, relative to the device */
+	bool partition_front;         /* locator bridges an unfinished GPT shrink */
 	bool volume_at_origin;        /* sector zero was published by a move */
 	u32 fat_start;
 	unsigned long fat_length;     /* FAT start & length (sec.) */
@@ -416,10 +417,12 @@ void fat_partition_stage_done(struct super_block *sb, void *cookie);
 int fat_validate_partition_move(struct super_block *sb, u64 start);
 int fat_stage_partition_move(struct super_block *sb, struct block_device *whole,
 			     u64 start, void **cookie);
-void fat_finish_partition_move(struct super_block *sb, void *cookie, bool failed);
+int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only,
+			      void **cookie);
+void fat_finish_partition_move(struct super_block *sb, void *cookie, bool rebased, bool failed);
 bool fat_has_origin_marker(const struct fat_boot_fsinfo *info);
 int fat_front_read_locator(struct super_block *sb, const void *data, u64 *start,
-			   u32 *sector_size, u32 *vol_id);
+			   u32 *sector_size, u32 *vol_id, bool *partition_front);
 
 struct fiemap_extent_info;
 int fat_fiemap(struct inode *inode, struct fiemap_extent_info *info, u64 start, u64 len);

@@ -1066,8 +1066,8 @@ out:
 	return err;
 }
 
-static int gpt_stage_move(struct gpt_resize *tx, struct super_block *sb, u64 new_start,
-			  void **cookie, bool *publishing)
+static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb, u64 new_start,
+				  bool front, void **cookie, bool *publishing)
 {
 	struct gpt_resize_copy *active = tx->primary.valid ? &tx->primary : &tx->backup;
 	u64 mounted = div_u64((u64)get_start_sect(sb->s_bdev) << SECTOR_SHIFT, tx->block_size);
@@ -1075,6 +1075,21 @@ static int gpt_stage_move(struct gpt_resize *tx, struct super_block *sb, u64 new
 
 	if (active->start != mounted)
 		return -ESTALE;
+
+	if (front) {
+		bool reuse_only;
+
+		/*
+		 * Both starts must resolve to the same filesystem once any
+		 * valid GPT copy advertises the new start.
+		 */
+		reuse_only = gpt_resize_matches(&tx->primary, tx->new_start, tx->new_end) ||
+			     gpt_resize_matches(&tx->backup, tx->new_start, tx->new_end);
+		err = sb->s_op->stage_partition_front(sb, new_start, reuse_only, cookie);
+		*publishing = !err && mounted != tx->new_start;
+		return err;
+	}
+
 	err = sb->s_op->validate_partition_move(sb, new_start);
 	if (err)
 		return err;
@@ -1115,7 +1130,7 @@ static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_
 	    max(old_end, new_end) > bdev_nr_bytes(whole) ||
 	    tx->last <= 2 * tx->array_blocks + 2)
 		return -EINVAL;
-	if (moving && shrinking)
+	if (moving && shrinking && new_end != old_end)
 		return -EINVAL;
 	if (moving && !shrinking && req->old_start < new_end && req->new_start < old_end)
 		return -EINVAL;
@@ -1138,15 +1153,20 @@ int bdev_gpt_change_partition(struct file *file, const struct fs_partition_chang
 	unsigned int nofs;
 	int err, thaw_err;
 	bool moving = req->old_start != new_start;
-	bool changed = false, publishing = false;
+	bool front = moving && req->old_size != new_size;
+	bool changed = false, rebased = false, publishing = false;
 
 	if (file->f_op == &def_blk_fops || req->flags || req->scratch_start)
 		return -EINVAL;
 	if (!part || !bdev_is_partition(part) || !part->bd_meta_info ||
 	    sb->s_op->freeze_super || sb->s_op->thaw_super)
 		return -EOPNOTSUPP;
-	if (moving && (!sb->s_op->validate_partition_move || !sb->s_op->stage_partition_move ||
-		       !sb->s_op->finish_partition_move))
+	if (moving && !sb->s_op->finish_partition_move)
+		return -EOPNOTSUPP;
+	if (front && !sb->s_op->stage_partition_front)
+		return -EOPNOTSUPP;
+	if (moving && !front &&
+	    (!sb->s_op->validate_partition_move || !sb->s_op->stage_partition_move))
 		return -EOPNOTSUPP;
 	if (!moving && !sb->s_op->shrink_partition)
 		return -EOPNOTSUPP;
@@ -1183,7 +1203,8 @@ int bdev_gpt_change_partition(struct file *file, const struct fs_partition_chang
 			err = blkdev_issue_flush(part);
 		if (!err) {
 			if (moving)
-				err = gpt_stage_move(&tx, sb, new_start, &cookie, &publishing);
+				err = gpt_stage_start_change(&tx, sb, new_start, front,
+							     &cookie, &publishing);
 			else
 				err = sb->s_op->shrink_partition(sb, new_size, &cookie);
 		}
@@ -1195,17 +1216,21 @@ int bdev_gpt_change_partition(struct file *file, const struct fs_partition_chang
 		mutex_lock(&disk->open_mutex);
 		if (!disk_live(disk)) {
 			err = -ENXIO;
-		} else if (get_start_sect(part) != new_start >> SECTOR_SHIFT) {
-			WRITE_ONCE(part->bd_start_sect, new_start >> SECTOR_SHIFT);
-			changed = true;
-		} else if (bdev_nr_bytes(part) != new_size) {
-			bdev_set_nr_sectors(part, new_size >> SECTOR_SHIFT);
-			changed = true;
+		} else {
+			if (bdev_nr_bytes(part) != new_size) {
+				bdev_set_nr_sectors(part, new_size >> SECTOR_SHIFT);
+				changed = true;
+			}
+			if (get_start_sect(part) != new_start >> SECTOR_SHIFT) {
+				WRITE_ONCE(part->bd_start_sect, new_start >> SECTOR_SHIFT);
+				rebased = true;
+				changed = true;
+			}
 		}
 		mutex_unlock(&disk->open_mutex);
 	}
 	if (moving)
-		sb->s_op->finish_partition_move(sb, cookie, publishing && err);
+		sb->s_op->finish_partition_move(sb, cookie, rebased, publishing && err);
 	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);
 	if (!err)
 		err = thaw_err;

@@ -9,7 +9,7 @@ Request format
 ``FS_IOC_CHANGE_PARTITION`` takes a pointer to ``struct
 fs_partition_change`` on a descriptor for the mounted filesystem.
 It requires ``CAP_SYS_ADMIN`` and a writable mount. FAT32 VFAT
-supports shrinking a mounted GPT partition from the end and moving it.
+supports shrinking and moving a mounted GPT partition.
 
 Supply the original start and length in ``old_start`` and
 ``old_size``. Specify the desired start and length in ``new_start``
@@ -19,6 +19,8 @@ size, and both lengths must be nonzero. The geometry selects the
 operation:
 
 * A fixed start and a smaller length shrink the partition from the end.
+* A smaller length and a fixed end shrink the partition from the front.
+  Set ``new_start`` to ``old_start + old_size - new_size``.
 * A different start and the same length move the partition.
 * Identical geometry verifies or repairs the GPT copies at that geometry.
 
@@ -74,6 +76,32 @@ writes and successful flushes that make the preceding writes durable.
 The fault selftests use GPT images with a neighboring partition and
 check the table copies, the recovered filesystem, the live partition
 size, and the neighbor's preserved data.
+
+Shrinking from the front
+------------------------
+
+FAT32 prepares the smaller filesystem at the new start, moving
+allocated clusters as needed and writing ordinary boot sectors there.
+The amount removed must be a multiple of the FAT cluster size and
+large enough for the two metadata regions to be disjoint. The remaining
+filesystem must still qualify as FAT32 and have room for the relocated
+clusters and directory copies.
+
+FAT32 flushes the smaller layout, then writes and flushes a locator at
+the old partition start. With the original GPT geometry, a kernel that
+supports this locator can mount the smaller filesystem through it.
+With the new GPT geometry, the filesystem is mounted directly. Both
+placements use the same filesystem data once GPT publication begins.
+The kernel updates GPT backup first, then changes both the start and
+length of the live partition. Open files and mappings continue to
+refer to the same files.
+
+An I/O error during locator or GPT publication fences the mount when
+the result is uncertain. Unmount, rescan, and reopen the partition
+before retrying. Pass the same request on retry.
+If the smaller filesystem has already been published, the kernel
+reuses it and completes the GPT updates. Keep the removed prefix and
+the partition layout intact until the operation or its retry succeeds.
 
 Nonoverlapping moves
 --------------------
