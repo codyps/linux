@@ -861,15 +861,15 @@ struct fat_front_layout {
 	__le32 *fat;
 };
 
-static int fat_check_move_geometry(struct super_block *sb, struct buffer_head *boot_bh,
+static int fat_check_move_geometry(struct super_block *sb, const void *block,
 				   u32 *sectors, u32 *backup)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
-	struct fat_boot_sector *boot = (void *)boot_bh->b_data;
+	const struct fat_boot_sector *boot = block;
 	u32 data_start = sbi->data_start - sbi->volume_start;
 	u32 total = le32_to_cpu(boot->total_sect);
 
-	if (get_unaligned_le16(boot_bh->b_data + 510) != 0xaa55 ||
+	if (get_unaligned_le16((const u8 *)block + 510) != 0xaa55 ||
 	    get_unaligned_le16(boot->sector_size) != sb->s_blocksize ||
 	    get_unaligned_le16(boot->sectors) || boot->fat_length ||
 	    get_unaligned_le16(boot->dir_entries) ||
@@ -910,7 +910,7 @@ static int fat_front_geometry(struct super_block *sb, struct fat_front_layout *l
 	u32 start = layout->start;
 	int err;
 
-	err = fat_check_move_geometry(sb, boot_bh, &total, &layout->backup);
+	err = fat_check_move_geometry(sb, boot_bh->b_data, &total, &layout->backup);
 	if (err)
 		return err;
 
@@ -1331,18 +1331,23 @@ int fat_relocate_front(struct super_block *sb, u32 start, struct fat_move_ctx *c
 	return fat_relocate_front_at(sb, start, NULL, ctx);
 }
 
-static int fat_stage_volume_write(struct super_block *sb, struct block_device *whole,
-				  sector_t sector, void *block)
+struct fat_volume_copy {
+	struct block_device *whole;
+	sector_t scratch;
+	sector_t start;
+	u32 backup;
+	u32 hidden;
+};
+
+static int fat_volume_io(struct super_block *sb, struct block_device *whole,
+			 sector_t sector, void *block, blk_opf_t opf)
 {
 	struct bio_vec bvec;
 	struct bio bio;
 	int err;
 
-	if (!whole)
-		return fat_stage_write(sb, sector, block);
-
 	/* Use the staging page directly, independent of the GPT buffer cache. */
-	bio_init(&bio, whole, &bvec, 1, REQ_OP_WRITE | REQ_SYNC);
+	bio_init(&bio, whole, &bvec, 1, opf);
 	bio.bi_iter.bi_sector = sector << (sb->s_blocksize_bits - SECTOR_SHIFT);
 	__bio_add_page(&bio, virt_to_page(block), sb->s_blocksize, 0);
 	err = submit_bio_wait(&bio);
@@ -1350,14 +1355,30 @@ static int fat_stage_volume_write(struct super_block *sb, struct block_device *w
 	return err;
 }
 
+static int fat_volume_read(struct super_block *sb, const struct fat_volume_copy *copy,
+			   sector_t sector, void *block, bool fresh)
+{
+	if (copy->scratch)
+		return fat_volume_io(sb, copy->whole, copy->scratch + sector, block, REQ_OP_READ);
+	return fat_stage_read(sb, MSDOS_SB(sb)->volume_start + sector, block, fresh);
+}
+
+static int fat_volume_write(struct super_block *sb, const struct fat_volume_copy *copy,
+			    sector_t sector, void *block)
+{
+	sector += copy->start;
+	if (copy->whole)
+		return fat_volume_io(sb, copy->whole, sector, block, REQ_OP_WRITE | REQ_SYNC);
+	return fat_stage_write(sb, sector, block);
+}
+
 static int fat_stage_volume(struct super_block *sb, struct fat_move_state *st,
-			    struct buffer_head *boot, struct block_device *whole,
-			    sector_t start, u32 backup, u32 hidden, void *block)
+			    const struct fat_volume_copy *copy, void *block)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
-	struct fat_boot_sector *new_boot = block;
+	struct fat_boot_sector *boot = block;
 	struct fat_boot_fsinfo *info = block;
-	bool local = !whole;
+	bool local = !copy->whole;
 	u32 old = sbi->volume_start;
 	u32 fsinfo = sbi->fsinfo_sector - old;
 	u32 data = sbi->data_start - old;
@@ -1366,28 +1387,27 @@ static int fat_stage_volume(struct super_block *sb, struct fat_move_state *st,
 	int err;
 
 	/* An in-device move publishes its locator at sector zero separately. */
-	for (n = local && !start ? 1 : 0; n < data; n++) {
+	for (n = local && !copy->start ? 1 : 0; n < data; n++) {
+		bool is_boot = !n || n == copy->backup;
+
 		if (fatal_signal_pending(current))
 			return -ERESTARTSYS;
-		if (!n || n == backup) {
-			memcpy(block, boot->b_data, sb->s_blocksize);
-			new_boot->hidden = cpu_to_le32(hidden);
+		err = fat_volume_read(sb, copy, is_boot ? 0 : n, block, false);
+		if (err)
+			return err;
+		if (is_boot) {
+			boot->hidden = cpu_to_le32(copy->hidden);
 			if (n)
-				new_boot->fat32.state &= ~FAT_STATE_DIRTY;
-		} else {
-			err = fat_stage_read(sb, old + n, block, false);
-			if (err)
-				return err;
-			if (local && n == fsinfo) {
-				u8 *marker = (u8 *)info->reserved1 + FAT_ORIGIN_OFFSET;
+				boot->fat32.state &= ~FAT_STATE_DIRTY;
+		} else if (local && n == fsinfo) {
+			u8 *marker = (u8 *)info->reserved1 + FAT_ORIGIN_OFFSET;
 
-				if (!start)
-					memcpy(marker, FAT_ORIGIN_MAGIC, FAT_ORIGIN_LEN);
-				else if (fat_has_origin_marker(info))
-					memset(marker, 0, FAT_ORIGIN_LEN);
-			}
+			if (!copy->start)
+				memcpy(marker, FAT_ORIGIN_MAGIC, FAT_ORIGIN_LEN);
+			else if (fat_has_origin_marker(info))
+				memset(marker, 0, FAT_ORIGIN_LEN);
 		}
-		err = fat_stage_volume_write(sb, whole, start + n, block);
+		err = fat_volume_write(sb, copy, n, block);
 		if (err)
 			return err;
 		cond_resched();
@@ -1398,13 +1418,12 @@ static int fat_stage_volume(struct super_block *sb, struct fat_move_state *st,
 		if (fatal_signal_pending(current))
 			return -ERESTARTSYS;
 		if (st->fat[c] && st->fat[c] != BAD_FAT32) {
-			sector = fat_clus_to_blknr(sbi, c);
+			sector = fat_clus_to_blknr(sbi, c) - old;
 			for (n = 0; n < sbi->sec_per_clus; n++) {
-				err = fat_stage_read(sb, sector + n, block, true);
+				err = fat_volume_read(sb, copy, sector + n, block, true);
 				if (err)
 					return err;
-				err = fat_stage_volume_write(sb, whole, start + (sector - old) + n,
-							     block);
+				err = fat_volume_write(sb, copy, sector + n, block);
 				if (err)
 					return err;
 			}
@@ -1464,7 +1483,8 @@ int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	u32 old = sbi->volume_start;
-	u32 sectors, backup, hidden, end;
+	struct fat_volume_copy copy = { .start = start };
+	u32 sectors, hidden, end;
 	struct buffer_head *boot, *anchor = NULL;
 	struct fat_boot_sector *new_boot;
 	void *block = NULL;
@@ -1477,7 +1497,7 @@ int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *
 	boot = sb_bread(sb, old);
 	if (!boot)
 		return -EIO;
-	err = fat_check_move_geometry(sb, boot, &sectors, &backup);
+	err = fat_check_move_geometry(sb, boot->b_data, &sectors, &copy.backup);
 	if (err)
 		goto out;
 	err = -EOVERFLOW;
@@ -1511,7 +1531,8 @@ int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *
 		err = -EIO;
 		goto out;
 	}
-	err = fat_stage_volume(sb, ctx->state, boot, NULL, start, backup, hidden, block);
+	copy.hidden = hidden;
+	err = fat_stage_volume(sb, ctx->state, &copy, block);
 	if (err)
 		goto out;
 
@@ -1592,10 +1613,14 @@ int fat_stage_partition_move(struct super_block *sb, struct block_device *whole,
 			     u64 start, void **cookie)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
-	u64 hidden = start >> sb->s_blocksize_bits;
+	struct fat_volume_copy copy = {
+		.whole = whole,
+		.start = start >> sb->s_blocksize_bits,
+		.hidden = start >> sb->s_blocksize_bits,
+	};
 	struct fat_move_ctx *ctx;
 	struct buffer_head *boot;
-	u32 sectors, backup;
+	u32 sectors;
 	struct page *page;
 	int err;
 
@@ -1613,14 +1638,13 @@ int fat_stage_partition_move(struct super_block *sb, struct block_device *whole,
 		err = page ? -EIO : -ENOMEM;
 		goto out;
 	}
-	err = fat_check_move_geometry(sb, boot, &sectors, &backup);
+	err = fat_check_move_geometry(sb, boot->b_data, &sectors, &copy.backup);
 	if (!err)
 		err = fat_move_prepare(sb, ctx);
 	if (!err)
 		err = fat_check_volume_positions(sb, ctx);
 	if (!err)
-		err = fat_stage_volume(sb, ctx->state, boot, whole, hidden, backup,
-				       hidden, page_address(page));
+		err = fat_stage_volume(sb, ctx->state, &copy, page_address(page));
 	if (!err)
 		err = blkdev_issue_flush(whole);
 out:
@@ -1633,6 +1657,43 @@ out:
 		return err;
 
 	return fat_drop_partition_cache(sb, ctx);
+}
+
+int fat_copy_partition_move(struct super_block *sb, struct block_device *whole,
+			    u64 scratch, u64 start, void *cookie)
+{
+	struct fat_move_ctx *ctx = cookie;
+	struct fat_volume_copy copy = {
+		.whole = whole,
+		.scratch = scratch >> sb->s_blocksize_bits,
+		.start = start >> sb->s_blocksize_bits,
+		.hidden = start >> sb->s_blocksize_bits,
+	};
+	struct fat_boot_sector *boot;
+	struct page *page;
+	u32 sectors;
+	int err;
+
+	page = alloc_page(GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+
+	boot = page_address(page);
+	err = fat_volume_read(sb, &copy, 0, boot, false);
+	if (err)
+		goto out;
+	err = fat_check_move_geometry(sb, boot, &sectors, &copy.backup);
+	if (!err && le32_to_cpu(boot->hidden) != copy.scratch)
+		err = -EUCLEAN;
+	if (err)
+		goto out;
+
+	err = fat_stage_volume(sb, ctx->state, &copy, boot);
+	if (!err)
+		err = blkdev_issue_flush(whole);
+out:
+	__free_page(page);
+	return err;
 }
 
 int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only,
@@ -1677,7 +1738,7 @@ int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only
 		bh = sb_bread(sb, offset);
 		if (bh) {
 			boot = (void *)bh->b_data;
-			err = fat_check_move_geometry(sb, bh, &sectors, &backup);
+			err = fat_check_move_geometry(sb, bh->b_data, &sectors, &backup);
 			if (!err && le32_to_cpu(boot->hidden) != hidden)
 				err = -EUCLEAN;
 			brelse(bh);

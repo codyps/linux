@@ -24,7 +24,9 @@ operation:
 * A different start and the same length move the partition.
 * Identical geometry verifies or repairs the GPT copies at that geometry.
 
-Set ``scratch_start`` and ``flags`` to zero.
+Set ``scratch_start`` to zero for shrinks, nonoverlapping moves and
+identical geometry. An overlapping move requires a workspace at
+``scratch_start``. Set ``flags`` to zero.
 
 The kernel verifies the live partition and on-disk entry, including
 the partition UUID. Stale geometry returns ``ESTALE``. Growth and
@@ -134,3 +136,28 @@ partition is already at the destination, it repairs the GPT copies without
 recopying the filesystem. Wait for a successful move or retry before
 reusing either extent. Query the active offset using the partition
 device's ``start`` sysfs attribute, which reports units of 512 bytes.
+
+Overlapping moves
+-----------------
+
+With zero flags, supply the byte offset of an unpartitioned extent
+on the same disk in ``scratch_start``. The scratch extent must fit
+``old_size`` bytes, be disjoint from both the source and destination,
+and be available for overwriting.
+
+The kernel freezes the filesystem, copies it to scratch and flushes
+that copy. It then publishes the scratch offset in both GPTs. Only
+after both tables are durable can the final copy overwrite sectors in
+the original extent. Once the destination and both GPTs are durable,
+the kernel switches the existing partition device directly to the
+destination and resumes the filesystem at the same size.
+
+If the operation is interrupted, the partition may reopen at the
+original, scratch or final offset. A kernel that encounters an
+uncertain GPT publication or an error during the second copy fences
+the original mount. Unmount, rescan the disk, and reopen the partition
+before retrying. Pass the same original request, including the scratch
+offset. The retry uses whichever copy was mounted, so it retains any
+writes made after reopening. Keep all three extents reserved until
+a successful move or retry. The scratch copy may contain filesystem
+data after the move.

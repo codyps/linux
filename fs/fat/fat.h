@@ -417,6 +417,8 @@ void fat_partition_stage_done(struct super_block *sb, void *cookie);
 int fat_validate_partition_move(struct super_block *sb, u64 start);
 int fat_stage_partition_move(struct super_block *sb, struct block_device *whole,
 			     u64 start, void **cookie);
+int fat_copy_partition_move(struct super_block *sb, struct block_device *whole,
+			    u64 scratch, u64 start, void *cookie);
 int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only,
 			      void **cookie);
 void fat_finish_partition_move(struct super_block *sb, void *cookie, bool rebased, bool failed);

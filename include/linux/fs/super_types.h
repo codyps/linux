@@ -104,6 +104,9 @@ struct super_operations {
 	/* Stage a durable copy and quiesce readers until finish_partition_move. */
 	int (*stage_partition_move)(struct super_block *sb, struct block_device *whole,
 				    u64 start, void **cookie);
+	/* Copy from the durable scratch extent with the staging locks still held. */
+	int (*copy_partition_move)(struct super_block *sb, struct block_device *whole,
+				   u64 scratch, u64 start, void *cookie);
 	/* The old start must still resolve to the staged filesystem on success. */
 	int (*stage_partition_front)(struct super_block *sb, u64 start, bool reuse_only,
 				     void **cookie);
