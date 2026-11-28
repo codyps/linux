@@ -686,4 +686,16 @@ struct procmap_query {
 #define FS_SHUTDOWN_FLAGS_LOGFLUSH	0x1	/* flush log but not data*/
 #define FS_SHUTDOWN_FLAGS_NOLOGFLUSH	0x2	/* don't flush log nor data */
 
+/* Coordinated partition and filesystem change. Geometry is in bytes. */
+struct fs_partition_change {
+	__u64 old_start;	/* Original byte offset on the whole disk */
+	__u64 old_size;		/* Original partition length */
+	__u64 new_start;	/* Requested byte offset on the whole disk */
+	__u64 new_size;		/* Requested partition length */
+	__u64 scratch_start;	/* Workspace byte offset, or zero when unused */
+	__u64 flags;
+};
+
+#define FS_IOC_CHANGE_PARTITION _IOW('X', 126, struct fs_partition_change)
+
 #endif /* _UAPI_LINUX_FS_H */

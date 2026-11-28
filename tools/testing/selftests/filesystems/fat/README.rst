@@ -93,3 +93,10 @@ Individual cases can be selected with the kselftest harness, for example::
     ./shrink_fault -r shrink_fault.reverse_flush.power_loss
     ./shrink_fault -r shrink_fault.move_directory.power_loss
     ./shrink_fault -r shrink_fault.move_root.persistent_errors
+
+The GPT variants use a partition-scanning loop device layered over the
+faulting NBD disk. They move a file cluster into the tail before the
+coordinated shrink, inject errors throughout the filesystem and GPT writes,
+and rescan the remaining disk through a fresh loop device. The checks
+cover the primary and backup GPT CRCs, live partition size, file contents,
+a clean ``fsck.fat -n``, and the unchanged neighboring partition.

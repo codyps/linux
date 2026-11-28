@@ -98,6 +98,9 @@ struct super_operations {
 	int (*thaw_super)(struct super_block *sb, enum freeze_holder who,
 			  const void *owner);
 	int (*unfreeze_fs)(struct super_block *sb);
+	/* Certify that a frozen filesystem fits within a durable device limit. */
+	int (*shrink_partition)(struct super_block *sb, u64 size, void **cookie);
+	void (*end_partition_shrink)(struct super_block *sb, void *cookie);
 	int (*statfs)(struct dentry *dentry, struct kstatfs *kstatfs);
 	void (*umount_begin)(struct super_block *sb);
 

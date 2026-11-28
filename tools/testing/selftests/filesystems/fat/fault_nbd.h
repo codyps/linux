@@ -16,6 +16,8 @@ struct fault_disk {
 	atomic_uint persists;
 	atomic_int hit;
 	unsigned int fail_write;
+	/* If set, match only writes containing this 512-byte sector. */
+	unsigned int fail_write_sector;
 	unsigned int fail_flush;
 	unsigned int cut;
 	bool fail_after;
@@ -124,6 +126,9 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 				atomic_fetch_add(&disk->writes, 1) + 1 : 0;
 			fail = index && disk->fail_write && index >= disk->fail_write &&
 				(disk->persistent || !atomic_load(&disk->hit));
+			if (disk->fail_write_sector)
+				fail &= offset / 512 <= disk->fail_write_sector &&
+					(offset + len) / 512 > disk->fail_write_sector;
 			if (!fail || disk->fail_after)
 				memcpy(cache + offset, payload, len);
 			free(payload);

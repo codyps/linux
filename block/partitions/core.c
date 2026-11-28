@@ -433,6 +433,10 @@ int bdev_add_partition(struct gendisk *disk, int partno, sector_t start,
 	int ret;
 
 	mutex_lock(&disk->open_mutex);
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+		mutex_unlock(&disk->open_mutex);
+		return -EBUSY;
+	}
 	if (!disk_live(disk)) {
 		ret = -ENXIO;
 		goto out;
@@ -462,6 +466,10 @@ int bdev_del_partition(struct gendisk *disk, int partno)
 	int ret = -ENXIO;
 
 	mutex_lock(&disk->open_mutex);
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+		mutex_unlock(&disk->open_mutex);
+		return -EBUSY;
+	}
 	part = xa_load(&disk->part_tbl, partno);
 	if (!part)
 		goto out_unlock;
@@ -495,6 +503,10 @@ int bdev_resize_partition(struct gendisk *disk, int partno, sector_t start,
 	int ret = -ENXIO;
 
 	mutex_lock(&disk->open_mutex);
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+		mutex_unlock(&disk->open_mutex);
+		return -EBUSY;
+	}
 	part = xa_load(&disk->part_tbl, partno);
 	if (!part)
 		goto out_unlock;

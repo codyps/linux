@@ -22,6 +22,7 @@
 #include <linux/mount.h>
 #include <linux/fscrypt.h>
 #include <linux/fileattr.h>
+#include <linux/blkdev.h>
 
 #include "internal.h"
 
@@ -529,6 +530,15 @@ static int do_vfs_ioctl(struct file *filp, unsigned int fd,
 
 	case FS_IOC_FIEMAP:
 		return ioctl_fiemap(filp, argp);
+	case FS_IOC_CHANGE_PARTITION: {
+		struct fs_partition_change req;
+
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+		return bdev_gpt_change_partition(filp, &req);
+	}
 
 	case FIGETBSZ:
 		/* anon_bdev filesystems may not have a block size */

@@ -998,6 +998,8 @@ static const struct super_operations fat_sops = {
 	.evict_inode	= fat_evict_inode,
 	.put_super	= fat_put_super,
 	.statfs		= fat_statfs,
+	.shrink_partition = fat_partition_shrink,
+	.end_partition_shrink = fat_partition_shrink_end,
 	.show_options	= fat_show_options,
 };
 

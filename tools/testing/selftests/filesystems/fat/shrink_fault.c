@@ -60,6 +60,8 @@ FIXTURE_VARIANT(shrink_fault) {
 	bool interior;
 	bool front;
 	bool volume;
+	bool gpt;
+	bool gpt_only_backup;
 };
 
 FIXTURE_VARIANT_ADD(shrink_fault, volatile_cache) {};
@@ -93,6 +95,152 @@ FIXTURE_VARIANT_ADD(shrink_fault, volume_reverse) {
 
 FIXTURE_VARIANT_ADD(shrink_fault, volume_through) { .volume = true, .write_through = true };
 
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_cache) { .gpt = true };
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_reverse) { .gpt = true, .reverse = true };
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_through) { .gpt = true, .write_through = true };
+
+#define GPT_OFFSET (1UL << 20)
+#define GPT_DISK_SIZE (IMAGE_SIZE + (8UL << 20))
+#define GPT_ARRAY_BYTES (128 * 128)
+#define GPT_LAST_LBA (GPT_DISK_SIZE / 512 - 1)
+
+static void store32(unsigned char *p, uint32_t value)
+{
+	value = htole32(value);
+	memcpy(p, &value, sizeof(value));
+}
+
+static void store64(unsigned char *p, uint64_t value)
+{
+	value = htole64(value);
+	memcpy(p, &value, sizeof(value));
+}
+
+static uint32_t get32(const unsigned char *p)
+{
+	uint32_t value;
+
+	memcpy(&value, p, sizeof(value));
+	return le32toh(value);
+}
+
+static uint64_t get64(const unsigned char *p)
+{
+	uint64_t value;
+
+	memcpy(&value, p, sizeof(value));
+	return le64toh(value);
+}
+
+static uint32_t gpt_crc(const unsigned char *data, size_t size)
+{
+	uint32_t crc = ~0U;
+
+	while (size--) {
+		crc ^= *data++;
+		for (int bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
+	}
+	return ~crc;
+}
+
+static void prepare_gpt(struct __test_metadata *_metadata,
+			struct _test_data_shrink_fault *self)
+{
+	unsigned char block[512] = {}, table[GPT_ARRAY_BYTES] = {};
+	uint64_t first = GPT_OFFSET / 512;
+	uint64_t neighbor = first + IMAGE_SIZE / 512;
+	unsigned int fd = self->image_fd;
+
+	block[446 + 4] = 0xee;
+	store32(block + 446 + 8, 1);
+	store32(block + 446 + 12, GPT_LAST_LBA);
+	block[510] = 0x55;
+	block[511] = 0xaa;
+	ASSERT_EQ(sizeof(block), pwrite(fd, block, sizeof(block), 0));
+
+	table[0] = 0xf1;
+	table[16] = 0xa1;
+	store64(table + 32, first);
+	store64(table + 40, neighbor - 1);
+	table[128] = 0xf2;
+	table[128 + 16] = 0xa2;
+	store64(table + 128 + 32, neighbor);
+	store64(table + 128 + 40, neighbor + 15);
+	for (int alternate = 0; alternate < 2; alternate++) {
+		uint64_t header = alternate ? GPT_LAST_LBA : 1;
+		uint64_t entries = alternate ? GPT_LAST_LBA - GPT_ARRAY_BYTES / 512 : 2;
+
+		memset(block, 0, sizeof(block));
+		memcpy(block, "EFI PART", 8);
+		store32(block + 8, 0x10000);
+		store32(block + 12, 92);
+		store64(block + 24, header);
+		store64(block + 32, alternate ? 1 : GPT_LAST_LBA);
+		store64(block + 40, 34);
+		store64(block + 48, GPT_LAST_LBA - 33);
+		block[56] = 0x57;
+		store64(block + 72, entries);
+		store32(block + 80, 128);
+		store32(block + 84, 128);
+		store32(block + 88, gpt_crc(table, sizeof(table)));
+		store32(block + 16, gpt_crc(block, 92));
+		ASSERT_EQ(sizeof(block), pwrite(fd, block, sizeof(block), header * 512));
+		ASSERT_EQ(sizeof(table), pwrite(fd, table, sizeof(table), entries * 512));
+	}
+	memset(block, 0x9e, sizeof(block));
+	ASSERT_EQ(sizeof(block), pwrite(fd, block, sizeof(block), neighbor * 512));
+	ASSERT_EQ(0, fsync(fd));
+}
+
+static uint64_t gpt_length(struct __test_metadata *_metadata,
+			   struct _test_data_shrink_fault *self, bool alternate)
+{
+	unsigned char block[512], table[GPT_ARRAY_BYTES];
+	uint64_t header = alternate ? GPT_LAST_LBA : 1;
+	uint64_t entries = alternate ? GPT_LAST_LBA - GPT_ARRAY_BYTES / 512 : 2;
+	uint32_t crc;
+	uint64_t start, end;
+
+	ASSERT_EQ(sizeof(block), pread(self->image_fd, block, sizeof(block), header * 512));
+	if (memcmp(block, "EFI PART", 8) || get32(block + 12) != 92)
+		return 0;
+	crc = get32(block + 16);
+	store32(block + 16, 0);
+	if (gpt_crc(block, 92) != crc)
+		return 0;
+	ASSERT_EQ(entries, get64(block + 72));
+	ASSERT_EQ(sizeof(table), pread(self->image_fd, table, sizeof(table), entries * 512));
+	if (gpt_crc(table, sizeof(table)) != get32(block + 88))
+		return 0;
+	start = get64(table + 32);
+	end = get64(table + 40);
+	ASSERT_EQ(GPT_OFFSET / 512, start);
+	ASSERT_TRUE(end == start + IMAGE_SIZE / 512 - 1 || end == start + SHRINK_SIZE / 512 - 1);
+	ASSERT_EQ(GPT_OFFSET / 512 + IMAGE_SIZE / 512, get64(table + 128 + 32));
+	ASSERT_EQ(GPT_OFFSET / 512 + IMAGE_SIZE / 512 + 15, get64(table + 128 + 40));
+	return (end - start + 1) * 512;
+}
+
+static void bind_gpt(struct __test_metadata *_metadata, struct _test_data_shrink_fault *self,
+		     int source, bool direct, char *part, size_t part_len)
+{
+	struct loop_info64 info = { .lo_flags = LO_FLAGS_PARTSCAN };
+	char loop[32];
+	int fd;
+
+	self->loop = loop_bind(source);
+	ASSERT_LE(0, self->loop);
+	snprintf(loop, sizeof(loop), "/dev/loop%d", self->loop);
+	fd = open(loop, O_RDWR);
+	ASSERT_LE(0, fd);
+	if (direct)
+		ASSERT_EQ(0, ioctl(fd, LOOP_SET_DIRECT_IO, 1));
+	ASSERT_EQ(0, ioctl(fd, LOOP_SET_STATUS64, &info));
+	close(fd);
+	snprintf(part, part_len, "/dev/loop%dp1", self->loop);
+}
+
 static void stop_disk(struct _test_data_shrink_fault *self)
 {
 	int status;
@@ -114,6 +262,10 @@ static void stop_disk(struct _test_data_shrink_fault *self)
 	if (self->mounted) {
 		umount(self->mountpoint);
 		self->mounted = false;
+	}
+	if (self->command == FS_IOC_CHANGE_PARTITION && self->loop >= 0) {
+		loop_clear(self->loop);
+		self->loop = -1;
 	}
 	if (self->nbd_fd >= 0) {
 		if (self->owned)
@@ -189,6 +341,14 @@ static unsigned char expected_byte(struct _test_data_shrink_fault *self, unsigne
 
 static int run_operation(struct _test_data_shrink_fault *self, int fd)
 {
+	if (self->command == FS_IOC_CHANGE_PARTITION) {
+		struct fs_partition_change req = {
+			.old_start = GPT_OFFSET, .old_size = IMAGE_SIZE,
+			.new_start = GPT_OFFSET, .new_size = SHRINK_SIZE,
+		};
+
+		return ioctl(self->mount_fd, self->command, &req);
+	}
 	if (self->command == FAT_IOCTL_MOVE_CLUSTERS)
 		return ioctl(fd, self->command, &self->move);
 	return ioctl(self->mount_fd, FAT_IOCTL_CHANGE_VOLUME, &self->change);
@@ -276,16 +436,36 @@ static void start_disk(struct __test_metadata *_metadata,
 	int sock[2], ready[2], fd;
 	uint64_t bytes;
 	uint64_t capacity = IMAGE_SIZE + (variant->volume ? VOLUME_OFFSET : 0);
+	char part[32];
+	const char *device = self->nbd;
 	bool staged = variant->front || variant->volume;
 
 	ASSERT_EQ(0, ftruncate(self->image_fd, 0));
-	ASSERT_EQ(0, ftruncate(self->image_fd, IMAGE_SIZE));
-	snprintf(cmd, sizeof(cmd), "mkfs.fat -F 32 -s 1 %s >/dev/null 2>&1", self->image);
-	ASSERT_EQ(0, system(cmd));
-	ASSERT_EQ(sizeof(self->boot), pread(self->image_fd, &self->boot,
-					    sizeof(self->boot), 0));
-	prepare_tail(_metadata, self, variant);
-	ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
+	if (variant->gpt) {
+		capacity = GPT_DISK_SIZE;
+		ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
+		snprintf(cmd, sizeof(cmd),
+			 "mkfs.fat -F 32 -s 1 --offset=2048 %s 131072 >/dev/null 2>&1",
+			 self->image);
+		ASSERT_EQ(0, system(cmd));
+		ASSERT_EQ(sizeof(self->boot), pread(self->image_fd, &self->boot,
+						    sizeof(self->boot), GPT_OFFSET));
+		self->command = FS_IOC_CHANGE_PARTITION;
+		strcpy(self->data_path, "preserved long filename");
+		prepare_gpt(_metadata, self);
+		if (variant->gpt_only_backup) {
+			ASSERT_EQ(1, pwrite(self->image_fd, "?", 1, 512));
+			ASSERT_EQ(0, fsync(self->image_fd));
+		}
+	} else {
+		ASSERT_EQ(0, ftruncate(self->image_fd, IMAGE_SIZE));
+		snprintf(cmd, sizeof(cmd), "mkfs.fat -F 32 -s 1 %s >/dev/null 2>&1", self->image);
+		ASSERT_EQ(0, system(cmd));
+		ASSERT_EQ(sizeof(self->boot), pread(self->image_fd, &self->boot,
+						    sizeof(self->boot), 0));
+		prepare_tail(_metadata, self, variant);
+		ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
+	}
 	memset(self->disk, 0, sizeof(*self->disk));
 	self->disk->write_through = variant->write_through;
 	self->disk->reverse = variant->reverse;
@@ -344,7 +524,11 @@ static void start_disk(struct __test_metadata *_metadata,
 		poll(NULL, 0, 1);
 	}
 	ASSERT_EQ(capacity, bytes);
-	ASSERT_EQ(0, mount(self->nbd, self->mountpoint, "vfat", 0, "usefree"));
+	if (variant->gpt) {
+		bind_gpt(_metadata, self, self->nbd_fd, true, part, sizeof(part));
+		device = part;
+	}
+	ASSERT_EQ(0, mount(device, self->mountpoint, "vfat", 0, "usefree"));
 	self->mounted = true;
 	self->mount_fd = open(self->mountpoint, O_RDONLY | O_DIRECTORY);
 	ASSERT_LE(0, self->mount_fd);
@@ -357,6 +541,16 @@ static void start_disk(struct __test_metadata *_metadata,
 	for (unsigned int i = 0; i < sizeof(data); i++)
 		data[i] = expected_byte(self, i);
 	ASSERT_EQ(sizeof(data), write(fd, data, sizeof(data)));
+	if (variant->gpt) {
+		uint32_t data_start = le16toh(self->boot.reserved) +
+			self->boot.fats * le32toh(self->boot.fat32.length);
+		struct fat_move_clusters tail = {
+			.dest_cluster = IMAGE_SIZE / 512 - data_start + 1,
+			.count = 1,
+		};
+
+		ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &tail));
+	}
 	ASSERT_EQ(0, fsync(fd));
 	close(fd);
 	ASSERT_EQ(0, syncfs(self->mount_fd));
@@ -432,6 +626,73 @@ static unsigned int defrag_prefix(struct __test_metadata *_metadata,
 	return prefix;
 }
 
+static void recover_gpt(struct __test_metadata *_metadata,
+			struct _test_data_shrink_fault *self, bool completed)
+{
+	struct fat_boot_sector boot;
+	unsigned char block[512];
+	char part[32], data[8192], cmd[192];
+	uint64_t primary, backup, length;
+	int fd;
+
+	stop_disk(self);
+	primary = gpt_length(_metadata, self, false);
+	backup = gpt_length(_metadata, self, true);
+	ASSERT_TRUE(primary || backup);
+	bind_gpt(_metadata, self, self->image_fd, false, part, sizeof(part));
+	fd = open(part, O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(0, ioctl(fd, BLKGETSIZE64, &length));
+	ASSERT_EQ(primary ? primary : backup, length);
+	close(fd);
+	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot), GPT_OFFSET));
+	ASSERT_LE((uint64_t)le32toh(boot.total_sect) * 512, length);
+	if (completed) {
+		ASSERT_EQ(SHRINK_SIZE, length);
+		ASSERT_EQ(SHRINK_SIZE, primary);
+		ASSERT_EQ(SHRINK_SIZE, backup);
+	}
+	ASSERT_EQ(0, mount(part, self->mountpoint, "vfat", 0, "usefree"));
+	self->mounted = true;
+	self->mount_fd = open(self->mountpoint, O_RDONLY | O_DIRECTORY);
+	ASSERT_LE(0, self->mount_fd);
+	fd = openat(self->mount_fd, self->data_path, O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(sizeof(data), read(fd, data, sizeof(data)));
+	for (unsigned int i = 0; i < sizeof(data); i++)
+		ASSERT_EQ(expected_byte(self, i), (unsigned char)data[i]);
+	ASSERT_EQ(0, run_operation(self, fd));
+	close(fd);
+	close(self->mount_fd);
+	self->mount_fd = -1;
+	ASSERT_EQ(0, umount(self->mountpoint));
+	self->mounted = false;
+	fd = open(part, O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(0, ioctl(fd, BLKGETSIZE64, &length));
+	ASSERT_EQ(SHRINK_SIZE, length);
+	close(fd);
+	ASSERT_EQ(SHRINK_SIZE, gpt_length(_metadata, self, false));
+	ASSERT_EQ(SHRINK_SIZE, gpt_length(_metadata, self, true));
+	ASSERT_EQ(sizeof(block), pread(self->image_fd, block, sizeof(block),
+				       GPT_OFFSET + IMAGE_SIZE));
+	for (unsigned int i = 0; i < sizeof(block); i++)
+		ASSERT_EQ(0x9e, block[i]);
+
+	/* Acknowledge only the dirty bit retained from the simulated crash. */
+	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot), GPT_OFFSET));
+	boot.fat32.state &= ~1;
+	ASSERT_EQ(1, pwrite(self->image_fd, &boot.fat32.state, 1,
+			    GPT_OFFSET + offsetof(struct fat_boot_sector, fat32.state)));
+	ASSERT_EQ(0, fsync(self->image_fd));
+	snprintf(cmd, sizeof(cmd), "fsck.fat -n %s >%s/fsck.log 2>&1", part, self->dir);
+	ASSERT_EQ(0, system(cmd));
+	snprintf(cmd, sizeof(cmd), "%s/fsck.log", self->dir);
+	unlink(cmd);
+	loop_clear(self->loop);
+	self->loop = -1;
+}
+
 static void recover_disk(struct __test_metadata *_metadata,
 			 struct _test_data_shrink_fault *self, bool completed, bool committed)
 {
@@ -447,6 +708,10 @@ static void recover_disk(struct __test_metadata *_metadata,
 	bool front = moved && self->change.old_size != self->change.new_size;
 	int fd, check_fd;
 
+	if (self->command == FS_IOC_CHANGE_PARTITION) {
+		recover_gpt(_metadata, self, completed);
+		return;
+	}
 	if (defrag || moved)
 		size = IMAGE_SIZE;
 	if (front)
@@ -650,7 +915,7 @@ static void run_faults(struct __test_metadata *_metadata,
 			}
 		}
 		close(live_fd);
-		if (!staged && mode != POWER_CUT && !persistent &&
+		if (!variant->gpt && !staged && mode != POWER_CUT && !persistent &&
 		    mode != WRITE_ERROR_CRASH && mode != FLUSH_ERROR_CRASH) {
 			char data[512];
 			int fd, ret;
@@ -701,7 +966,8 @@ TEST_F_TIMEOUT(shrink_fault, power_loss, 600)
 
 TEST_F_TIMEOUT(shrink_fault, persistent_errors, 900)
 {
-	if ((!variant->relocate && !variant->defrag && !variant->front && !variant->volume) ||
+	if ((!variant->relocate && !variant->defrag && !variant->front && !variant->volume &&
+	     !variant->gpt) ||
 	    variant->write_through || (variant->reverse && !variant->volume) || variant->two_tail)
 		SKIP(return, "persistent errors covered by volatile cache variants");
 	run_faults(_metadata, self, variant, WRITE_ERROR_CRASH);
@@ -768,13 +1034,97 @@ TEST_F_TIMEOUT(shrink_fault, cutover_same_device_remount, 180)
 	recover_disk(_metadata, self, false, true);
 }
 
+TEST_F_TIMEOUT(shrink_fault, gpt_live_contract, 180)
+{
+	struct _fixture_variant_shrink_fault damaged = *variant;
+	struct fs_partition_change req = {
+		.old_start = GPT_OFFSET, .old_size = IMAGE_SIZE,
+		.new_start = GPT_OFFSET, .new_size = SHRINK_SIZE,
+	};
+	char whole[32], part[32], data[8192];
+	uint64_t bytes;
+	int fd;
+	bool needs_remount = false;
+
+	if (!variant->gpt || variant->reverse || variant->write_through)
+		SKIP(return, "requires the GPT volatile cache variant");
+	start_disk(_metadata, self, variant);
+	snprintf(whole, sizeof(whole), "/dev/loop%d", self->loop);
+	fd = open(whole, O_RDWR);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	ASSERT_EQ(EBUSY, errno);
+	close(fd);
+
+	req.old_start += 512;
+	req.new_start += 512;
+	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	ASSERT_EQ(ESTALE, errno);
+	req.old_start = GPT_OFFSET;
+	req.new_start -= 512;
+
+	req.new_size = IMAGE_SIZE + 512;
+	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	ASSERT_EQ(EINVAL, errno);
+	req.new_size = SHRINK_SIZE;
+	req.scratch_start = GPT_OFFSET + IMAGE_SIZE;
+	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	ASSERT_EQ(EINVAL, errno);
+	req.scratch_start = 0;
+
+	/* An EIO on the primary BPB must not let a retry trust its cached copy. */
+	self->disk->fail_write = 1;
+	self->disk->fail_write_sector = GPT_OFFSET / 512;
+	atomic_store(&self->disk->armed, 1);
+	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	ASSERT_EQ(EIO, errno);
+	ASSERT_EQ(1, atomic_load(&self->disk->hit));
+	for (int retry = 0; retry < 3; retry++) {
+		ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+		if (errno == EBUSY) {
+			needs_remount = true;
+			break;
+		}
+		/* The covering block device may report the first EIO again. */
+		ASSERT_EQ(EIO, errno);
+	}
+	ASSERT_TRUE(needs_remount);
+	ASSERT_EQ(IMAGE_SIZE, gpt_length(_metadata, self, false));
+	ASSERT_EQ(IMAGE_SIZE, gpt_length(_metadata, self, true));
+	recover_gpt(_metadata, self, false);
+
+	start_disk(_metadata, self, variant);
+	ASSERT_EQ(0, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	snprintf(part, sizeof(part), "/dev/loop%dp1", self->loop);
+	fd = open(part, O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(0, ioctl(fd, BLKGETSIZE64, &bytes));
+	ASSERT_EQ(SHRINK_SIZE, bytes);
+	close(fd);
+	fd = openat(self->mount_fd, self->data_path, O_RDONLY);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(sizeof(data), read(fd, data, sizeof(data)));
+	for (unsigned int i = 0; i < sizeof(data); i++)
+		ASSERT_EQ(expected_byte(self, i), (unsigned char)data[i]);
+	close(fd);
+	recover_gpt(_metadata, self, true);
+
+	/* Repair an invalid primary before changing the only valid table. */
+	damaged.gpt_only_backup = true;
+	start_disk(_metadata, self, &damaged);
+	ASSERT_EQ(0, gpt_length(_metadata, self, false));
+	ASSERT_EQ(IMAGE_SIZE, gpt_length(_metadata, self, true));
+	ASSERT_EQ(0, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
+	recover_gpt(_metadata, self, true);
+}
+
 TEST_F_TIMEOUT(shrink_fault, volume_geometry_uncertain, 180)
 {
 	struct fat_volume_geometry geometry;
 	unsigned int flushes;
 
 	if (variant->write_through || variant->reverse || variant->relocate ||
-	    variant->defrag || variant->front || variant->volume)
+	    variant->defrag || variant->front || variant->volume || variant->gpt)
 		SKIP(return, "requires an unused-tail shrink with volatile cache");
 	start_disk(_metadata, self, variant);
 	atomic_store(&self->disk->armed, 1);

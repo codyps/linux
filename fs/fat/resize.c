@@ -448,3 +448,64 @@ int fat_move_file(struct file *file, const struct fat_move_clusters *move)
 		return -E2BIG;
 	return fat_resize_or_move(file, NULL, FAT_MOVE_FILE, move);
 }
+
+int fat_partition_shrink(struct super_block *sb, u64 size, void **cookie)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_boot_sector *boot;
+	struct fat_move_ctx *ctx;
+	struct buffer_head *bh;
+	u64 sectors = size >> sb->s_blocksize_bits;
+	int err;
+
+	if (!is_fat32(sbi) || !sbi->options.isvfat || sbi->options.nfs)
+		return -EOPNOTSUPP;
+	if (!IS_ALIGNED(size, sb->s_blocksize))
+		return -EINVAL;
+	if (sbi->volume_start)
+		return -EOPNOTSUPP;
+	if (READ_ONCE(sbi->relocate_failed))
+		return -EIO;
+	/* A failed write can leave an uptodate BPB that is not on disk. */
+	if (sbi->shrink_pending)
+		return -EBUSY;
+
+	ctx = kzalloc_obj(*ctx, GFP_NOFS);
+	if (!ctx)
+		return -ENOMEM;
+	*cookie = ctx;
+
+	down_write(&sbi->relocate_lock);
+	mutex_lock(&sbi->s_lock);
+	mutex_lock(&sbi->fat_lock);
+	bh = sb_bread(sb, 0);
+	if (!bh) {
+		err = -EIO;
+	} else {
+		boot = (void *)bh->b_data;
+		sectors = min_t(u64, sectors, le32_to_cpu(boot->total_sect));
+		brelse(bh);
+		err = fat_shrink(sb, sectors, true, ctx);
+	}
+	mutex_unlock(&sbi->fat_lock);
+	mutex_unlock(&sbi->s_lock);
+	fat_move_unlock(ctx);
+	up_write(&sbi->relocate_lock);
+	return err;
+}
+
+void fat_partition_shrink_end(struct super_block *sb, void *cookie)
+{
+	struct fat_move_ctx *ctx = cookie;
+
+	if (!ctx)
+		return;
+	if (READ_ONCE(MSDOS_SB(sb)->relocate_failed)) {
+		down_write(&sb->s_umount);
+		if (sb->s_writers.frozen == SB_UNFROZEN)
+			sb->s_flags |= SB_RDONLY;
+		up_write(&sb->s_umount);
+	}
+	fat_move_release(ctx);
+	kfree(ctx);
+}

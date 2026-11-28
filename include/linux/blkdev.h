@@ -175,6 +175,7 @@ struct gendisk {
 #define GD_OWNS_QUEUE			6
 #define GD_ZONE_APPEND_USED		7
 #define GD_ERROR_INJECT			8
+#define GD_PARTITION_RESIZE		9
 
 	struct mutex open_mutex;	/* open/close mutex */
 	unsigned open_partitions;	/* number of open partitions */
@@ -975,6 +976,16 @@ static inline unsigned int bdev_nr_zones(struct block_device *bdev)
 	return disk_nr_zones(bdev->bd_disk);
 }
 
+struct fs_partition_change;
+#ifdef CONFIG_EFI_PARTITION
+int bdev_gpt_change_partition(struct file *file, const struct fs_partition_change *req);
+#else
+static inline int bdev_gpt_change_partition(struct file *file,
+					    const struct fs_partition_change *req)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 int bdev_disk_changed(struct gendisk *disk, bool invalidate);
 
 void put_disk(struct gendisk *disk);

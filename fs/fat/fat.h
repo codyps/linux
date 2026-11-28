@@ -411,6 +411,8 @@ extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg);
 int fat_change_volume(struct file *file, const struct fat_volume_change *change);
 int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
+int fat_partition_shrink(struct super_block *sb, u64 size, void **cookie);
+void fat_partition_shrink_end(struct super_block *sb, void *cookie);
 bool fat_has_origin_marker(const struct fat_boot_fsinfo *info);
 int fat_front_read_locator(struct super_block *sb, const void *data, u64 *start,
 			   u32 *sector_size, u32 *vol_id);

@@ -17,6 +17,7 @@ Block
    ioprio
    kyber-iosched
    null_blk
+   partition-resize
    pr
    stat
    switching-sched

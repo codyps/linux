@@ -87,6 +87,10 @@
 #include <linux/ctype.h>
 #include <linux/math64.h>
 #include <linux/slab.h>
+#include <linux/bio.h>
+#include <linux/fs/super.h>
+#include <linux/mount.h>
+#include <linux/sched/mm.h>
 #include "check.h"
 #include "efi.h"
 
@@ -618,8 +622,9 @@ static int find_valid_gpt(struct parsed_partitions *state, gpt_header **gpt,
 		good_agpt = is_gpt_valid(state,
 					 le64_to_cpu(pgpt->alternate_lba),
 					 &agpt, &aptes);
-        if (!good_agpt && force_gpt)
-                good_agpt = is_gpt_valid(state, lastlba, &agpt, &aptes);
+	/* A write interrupted between the array and header can invalidate GPT #1. */
+	if (!good_agpt && (force_gpt || good_pmbr == GPT_MBR_PROTECTIVE))
+		good_agpt = is_gpt_valid(state, lastlba, &agpt, &aptes);
 
 	if (!good_agpt && force_gpt && fops->alternative_gpt_sector) {
 		sector_t agpt_sector;
@@ -754,4 +759,366 @@ int efi_partition(struct parsed_partitions *state)
 	kfree(gpt);
 	seq_buf_puts(&state->pp_buf, "\n");
 	return 1;
+}
+
+/* First writable layout supported by FS_IOC_CHANGE_PARTITION. */
+#define GPT_RESIZE_ENTRIES	128
+#define GPT_RESIZE_ARRAY_SIZE	(GPT_RESIZE_ENTRIES * sizeof(gpt_entry))
+
+struct gpt_resize_copy {
+	gpt_header header;
+	gpt_entry *entries;
+	u64 end;
+	bool valid;
+};
+
+struct gpt_resize {
+	struct block_device *whole;
+	const char *partuuid;
+	struct page *page;
+	unsigned int block_size;
+	unsigned int array_blocks;
+	u64 last;
+	u64 start;
+	u64 old_end;
+	u64 new_end;
+	unsigned int entry;
+	struct gpt_resize_copy primary, backup;
+};
+
+static int gpt_resize_io(struct gpt_resize *tx, u64 lba, blk_opf_t opf)
+{
+	struct bio *bio;
+	int err;
+
+	bio = bio_alloc(tx->whole, 1, opf, GFP_NOIO);
+	bio->bi_iter.bi_sector = lba * (tx->block_size >> SECTOR_SHIFT);
+	if (bio_add_page(bio, tx->page, tx->block_size, 0) != tx->block_size)
+		err = -EIO;
+	else
+		err = submit_bio_wait(bio);
+	bio_put(bio);
+	return err;
+}
+
+static u64 gpt_resize_array_lba(struct gpt_resize *tx, bool backup)
+{
+	return backup ? tx->last - tx->array_blocks : 2;
+}
+
+static int gpt_resize_read(struct gpt_resize *tx, struct gpt_resize_copy *copy, bool backup)
+{
+	u64 header_lba = backup ? tx->last : 1;
+	u64 other_lba = backup ? 1 : tx->last;
+	u64 array_lba = gpt_resize_array_lba(tx, backup);
+	void *block = page_address(tx->page);
+	gpt_header *h = &copy->header;
+	u64 first, last, start, end;
+	u32 crc;
+	unsigned int i;
+	int err;
+
+	err = gpt_resize_io(tx, header_lba, REQ_OP_READ);
+	if (err)
+		return err;
+	memcpy(h, block, sizeof(*h));
+	if (le64_to_cpu(h->signature) != GPT_HEADER_SIGNATURE)
+		return 0;
+	if (le32_to_cpu(h->header_size) < sizeof(*h) ||
+	    le32_to_cpu(h->header_size) > tx->block_size)
+		return 0;
+	crc = le32_to_cpu(h->header_crc32);
+	((gpt_header *)block)->header_crc32 = 0;
+	if (efi_crc32(block, le32_to_cpu(h->header_size)) != crc)
+		return 0;
+	if (le32_to_cpu(h->header_size) != sizeof(*h) ||
+	    le32_to_cpu(h->revision) != GPT_HEADER_REVISION_V1 ||
+	    h->reserved1 || le64_to_cpu(h->my_lba) != header_lba ||
+	    le64_to_cpu(h->alternate_lba) != other_lba ||
+	    le64_to_cpu(h->partition_entry_lba) != array_lba ||
+	    le32_to_cpu(h->num_partition_entries) != GPT_RESIZE_ENTRIES ||
+	    le32_to_cpu(h->sizeof_partition_entry) != sizeof(gpt_entry))
+		return -EOPNOTSUPP;
+	first = le64_to_cpu(h->first_usable_lba);
+	last = le64_to_cpu(h->last_usable_lba);
+	if (first < 2 + tx->array_blocks || first > last ||
+	    last >= gpt_resize_array_lba(tx, true))
+		return 0;
+	for (i = 0; i < tx->array_blocks; i++) {
+		err = gpt_resize_io(tx, array_lba + i, REQ_OP_READ);
+		if (err)
+			return err;
+		memcpy((u8 *)copy->entries + i * tx->block_size, block, tx->block_size);
+	}
+	if (efi_crc32(copy->entries, GPT_RESIZE_ARRAY_SIZE) !=
+	    le32_to_cpu(h->partition_entry_array_crc32))
+		return 0;
+
+	/* A valid table outside the expected transaction is never repaired. */
+	for (i = 0; i < GPT_RESIZE_ENTRIES; i++) {
+		gpt_entry *ent = &copy->entries[i];
+
+		if (!memchr_inv(&ent->partition_type_guid, 0, sizeof(efi_guid_t))) {
+			if (i == tx->entry)
+				return -ESTALE;
+			continue;
+		}
+		start = le64_to_cpu(ent->starting_lba);
+		end = le64_to_cpu(ent->ending_lba);
+		if (start < first || end > last || start > end)
+			return -EUCLEAN;
+		if (i == tx->entry) {
+			char uuid[PARTITION_META_INFO_UUIDLTH];
+
+			efi_guid_to_str(&ent->unique_partition_guid, uuid);
+			if (strcmp(uuid, tx->partuuid))
+				return -ESTALE;
+			if (start != tx->start || (end != tx->old_end && end != tx->new_end))
+				return -ESTALE;
+			copy->end = end;
+		} else if (start <= tx->old_end && end >= tx->start) {
+			return -EBUSY;
+		}
+	}
+	copy->valid = true;
+	return 0;
+}
+
+static int gpt_resize_prepare(struct gpt_resize *tx)
+{
+	struct gpt_resize_copy *p = &tx->primary, *b = &tx->backup;
+	__le64 b_end;
+	int err;
+
+	tx->page = alloc_page(GFP_KERNEL);
+	p->entries = kmalloc(GPT_RESIZE_ARRAY_SIZE, GFP_KERNEL);
+	b->entries = kmalloc(GPT_RESIZE_ARRAY_SIZE, GFP_KERNEL);
+	if (!tx->page || !p->entries || !b->entries)
+		return -ENOMEM;
+
+	/* Resolve writes from a prior failed attempt before trusting a copy. */
+	err = sync_blockdev(tx->whole);
+	if (!err)
+		err = blkdev_issue_flush(tx->whole);
+	if (err)
+		return err;
+	err = gpt_resize_io(tx, 0, REQ_OP_READ);
+	if (err)
+		return err;
+	if (is_pmbr_valid(page_address(tx->page), bdev_nr_sectors(tx->whole)) !=
+	    GPT_MBR_PROTECTIVE)
+		return -EOPNOTSUPP;
+
+	err = gpt_resize_read(tx, p, false);
+	if (!err)
+		err = gpt_resize_read(tx, b, true);
+	if (err)
+		return err;
+	if (!p->valid && !b->valid)
+		return -EUCLEAN;
+	if (!p->valid || !b->valid)
+		return 0;
+
+	if (memcmp(&p->header.disk_guid, &b->header.disk_guid, sizeof(efi_guid_t)) ||
+	    p->header.first_usable_lba != b->header.first_usable_lba ||
+	    p->header.last_usable_lba != b->header.last_usable_lba)
+		return -EUCLEAN;
+	b_end = b->entries[tx->entry].ending_lba;
+	b->entries[tx->entry].ending_lba = p->entries[tx->entry].ending_lba;
+	err = memcmp(p->entries, b->entries, GPT_RESIZE_ARRAY_SIZE) ? -EUCLEAN : 0;
+	b->entries[tx->entry].ending_lba = b_end;
+	return err;
+}
+
+static int gpt_resize_write(struct gpt_resize *tx, struct gpt_resize_copy *source,
+			    bool backup, bool repair, u64 end)
+{
+	u64 header_lba = backup ? tx->last : 1;
+	u64 array_lba = gpt_resize_array_lba(tx, backup);
+	struct gpt_resize_copy *dest = backup ? &tx->backup : &tx->primary;
+	gpt_header header = source->header;
+	void *block = page_address(tx->page);
+	unsigned int n = tx->entry * sizeof(gpt_entry) / tx->block_size;
+	unsigned int first = repair ? 0 : n, last = repair ? tx->array_blocks : n + 1;
+	int err;
+
+	source->entries[tx->entry].ending_lba = cpu_to_le64(end);
+	for (n = first; n < last; n++) {
+		memcpy(block, (u8 *)source->entries + n * tx->block_size, tx->block_size);
+		err = gpt_resize_io(tx, array_lba + n, REQ_OP_WRITE | REQ_SYNC);
+		if (err)
+			return err;
+	}
+	err = blkdev_issue_flush(tx->whole);
+	if (err)
+		return err;
+
+	header.my_lba = cpu_to_le64(header_lba);
+	header.alternate_lba = cpu_to_le64(backup ? 1 : tx->last);
+	header.partition_entry_lba = cpu_to_le64(array_lba);
+	header.partition_entry_array_crc32 =
+		cpu_to_le32(efi_crc32(source->entries, GPT_RESIZE_ARRAY_SIZE));
+	header.header_crc32 = 0;
+	header.header_crc32 = cpu_to_le32(efi_crc32(&header, sizeof(header)));
+	memset(block, 0, tx->block_size);
+	memcpy(block, &header, sizeof(header));
+	err = gpt_resize_io(tx, header_lba, REQ_OP_WRITE | REQ_SYNC);
+	if (!err)
+		err = blkdev_issue_flush(tx->whole);
+	if (!err) {
+		if (source != dest)
+			memcpy(dest->entries, source->entries, GPT_RESIZE_ARRAY_SIZE);
+		dest->header = header;
+		dest->end = end;
+		dest->valid = true;
+	}
+	return err;
+}
+
+static int gpt_resize_commit(struct gpt_resize *tx)
+{
+	struct gpt_resize_copy *p = &tx->primary, *b = &tx->backup;
+	int err;
+
+	/* Never overwrite the only valid copy. */
+	if (!p->valid && b->end != tx->new_end) {
+		err = gpt_resize_write(tx, b, false, true, b->end);
+		if (err)
+			return err;
+	}
+	if (!b->valid || b->end != tx->new_end) {
+		err = gpt_resize_write(tx, p, true, !b->valid, tx->new_end);
+		if (err)
+			return err;
+	}
+	if (!p->valid || p->end != tx->new_end)
+		return gpt_resize_write(tx, p->valid ? p : b, false, !p->valid, tx->new_end);
+	return 0;
+}
+
+static int gpt_resize_claim(struct super_block *sb, const struct fs_partition_change *req)
+{
+	struct block_device *part = sb->s_bdev;
+	struct gendisk *disk = part->bd_disk;
+	u64 size;
+	int err = -EBUSY;
+
+	mutex_lock(&disk->open_mutex);
+	if (!disk_live(disk)) {
+		err = -ENXIO;
+		goto out;
+	}
+	if (disk_openers(disk) != 1 || atomic_read(&part->bd_openers) != 1 ||
+	    test_bit(GD_PARTITION_RESIZE, &disk->state))
+		goto out;
+	size = bdev_nr_bytes(part);
+	if (req->old_start != (u64)get_start_sect(part) << SECTOR_SHIFT ||
+	    (req->old_size != size && req->new_size != size)) {
+		err = -ESTALE;
+		goto out;
+	}
+	set_bit(GD_PARTITION_RESIZE, &disk->state);
+	err = 0;
+out:
+	mutex_unlock(&disk->open_mutex);
+	return err;
+}
+
+int bdev_gpt_change_partition(struct file *file, const struct fs_partition_change *req)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct block_device *part = sb->s_bdev;
+	struct gendisk *disk;
+	struct gpt_resize tx = {};
+	u64 end;
+	void *cookie = NULL;
+	unsigned int nofs;
+	int err, thaw_err;
+	bool changed = false;
+
+	if (file->f_op == &def_blk_fops || req->flags || req->scratch_start ||
+	    req->old_start != req->new_start)
+		return -EINVAL;
+	if (!part || !bdev_is_partition(part) || !part->bd_meta_info ||
+	    !sb->s_op->shrink_partition ||
+	    sb->s_op->freeze_super || sb->s_op->thaw_super)
+		return -EOPNOTSUPP;
+	disk = part->bd_disk;
+	tx.whole = bdev_whole(part);
+	tx.partuuid = part->bd_meta_info->uuid;
+	tx.block_size = bdev_logical_block_size(tx.whole);
+	tx.array_blocks = GPT_RESIZE_ARRAY_SIZE / tx.block_size;
+	tx.last = last_lba(disk);
+	tx.entry = bdev_partno(part) - 1;
+	if (tx.block_size > PAGE_SIZE || tx.block_size > 4096 ||
+	    tx.entry >= GPT_RESIZE_ENTRIES || bdev_is_zoned(tx.whole) ||
+	    disk->flags & GENHD_FL_REMOVABLE)
+		return -EOPNOTSUPP;
+	if (!req->new_size || req->new_size > req->old_size ||
+	    !IS_ALIGNED(req->old_start | req->old_size | req->new_size, tx.block_size) ||
+	    check_add_overflow(req->old_start, req->old_size, &end) ||
+	    end > bdev_nr_bytes(tx.whole) || tx.last <= 2 * tx.array_blocks + 2)
+		return -EINVAL;
+	tx.start = div_u64(req->old_start, tx.block_size);
+	tx.old_end = div_u64(end, tx.block_size) - 1;
+	tx.new_end = tx.start + div_u64(req->new_size, tx.block_size) - 1;
+
+	err = mnt_get_write_access(file->f_path.mnt);
+	if (err)
+		return err;
+	err = gpt_resize_claim(sb, req);
+	if (err)
+		goto out_access;
+	err = gpt_resize_prepare(&tx);
+	if (err)
+		goto out_claim;
+
+	nofs = memalloc_nofs_save();
+	err = freeze_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);
+	if (err)
+		goto out_nofs;
+	down_read(&sb->s_umount);
+	if (sb_rdonly(sb) || bdev_read_only(part) || bdev_read_only(tx.whole)) {
+		err = -EROFS;
+	} else {
+		err = sync_filesystem(sb);
+		if (!err)
+			err = blkdev_issue_flush(part);
+		if (!err)
+			err = sb->s_op->shrink_partition(sb, req->new_size, &cookie);
+		if (!err)
+			err = gpt_resize_commit(&tx);
+	}
+	up_read(&sb->s_umount);
+	if (!err) {
+		mutex_lock(&disk->open_mutex);
+		if (!disk_live(disk)) {
+			err = -ENXIO;
+		} else if (bdev_nr_bytes(part) != req->new_size) {
+			bdev_set_nr_sectors(part, req->new_size >> SECTOR_SHIFT);
+			changed = true;
+		}
+		mutex_unlock(&disk->open_mutex);
+	}
+	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);
+	if (!err)
+		err = thaw_err;
+	if (sb->s_op->end_partition_shrink)
+		sb->s_op->end_partition_shrink(sb, cookie);
+out_nofs:
+	memalloc_nofs_restore(nofs);
+out_claim:
+	invalidate_bdev(tx.whole);
+	kfree(tx.primary.entries);
+	kfree(tx.backup.entries);
+	if (tx.page)
+		__free_page(tx.page);
+	mutex_lock(&disk->open_mutex);
+	clear_bit(GD_PARTITION_RESIZE, &disk->state);
+	mutex_unlock(&disk->open_mutex);
+	if (changed)
+		kobject_uevent(&part->bd_device.kobj, KOBJ_CHANGE);
+out_access:
+	mnt_put_write_access(file->f_path.mnt);
+	return err;
 }
