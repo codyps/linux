@@ -100,7 +100,14 @@ struct super_operations {
 	int (*unfreeze_fs)(struct super_block *sb);
 	/* Certify that a frozen filesystem fits within a durable device limit. */
 	int (*shrink_partition)(struct super_block *sb, u64 size, void **cookie);
-	void (*end_partition_shrink)(struct super_block *sb, void *cookie);
+	int (*validate_partition_move)(struct super_block *sb, u64 start);
+	/* Stage a durable copy and quiesce readers until finish_partition_move. */
+	int (*stage_partition_move)(struct super_block *sb, struct block_device *whole,
+				    u64 start, void **cookie);
+	/* Fence the frozen filesystem if publication may have failed partway. */
+	void (*finish_partition_move)(struct super_block *sb, void *cookie, bool failed);
+	/* Release the stage's references after thaw. */
+	void (*stage_partition_done)(struct super_block *sb, void *cookie);
 	int (*statfs)(struct dentry *dentry, struct kstatfs *kstatfs);
 	void (*umount_begin)(struct super_block *sb);
 

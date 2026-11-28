@@ -626,10 +626,10 @@ static int blk_partition_remap(struct bio *bio)
 	if (unlikely(should_fail_request(p, bio->bi_iter.bi_size)))
 		return -EIO;
 	if (bio_sectors(bio)) {
-		bio->bi_iter.bi_sector += p->bd_start_sect;
-		trace_block_bio_remap(bio, p->bd_dev,
-				      bio->bi_iter.bi_sector -
-				      p->bd_start_sect);
+		sector_t sector = bio->bi_iter.bi_sector;
+
+		bio->bi_iter.bi_sector += get_start_sect(p);
+		trace_block_bio_remap(bio, p->bd_dev, sector);
 	}
 	bio_set_flag(bio, BIO_REMAPPED);
 	return 0;

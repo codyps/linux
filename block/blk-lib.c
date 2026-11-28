@@ -16,7 +16,7 @@ static sector_t bio_discard_limit(struct block_device *bdev, sector_t sector)
 	sector_t granularity_aligned_sector;
 
 	if (bdev_is_partition(bdev))
-		sector += bdev->bd_start_sect;
+		sector += get_start_sect(bdev);
 
 	granularity_aligned_sector =
 		round_up(sector, discard_granularity >> SECTOR_SHIFT);

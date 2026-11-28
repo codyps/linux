@@ -888,12 +888,17 @@ static int fat_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct super_block *sb = dentry->d_sb;
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	u64 id = huge_encode_dev(sb->s_bdev->bd_dev);
+	int err;
+
+	err = fat_move_read_lock(sb);
+	if (err)
+		return err;
 
 	/* If the count of free cluster is still unknown, counts it here. */
 	if (sbi->free_clusters == -1 || !sbi->free_clus_valid) {
-		int err = fat_count_free_clusters(dentry->d_sb);
+		err = fat_count_free_clusters(sb);
 		if (err)
-			return err;
+			goto out;
 	}
 
 	mutex_lock(&sbi->fat_lock);
@@ -906,8 +911,9 @@ static int fat_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_namelen =
 		(sbi->options.isvfat ? FAT_LFN_LEN : 12) * NLS_MAX_CHARSET_SIZE;
 	mutex_unlock(&sbi->fat_lock);
-
-	return 0;
+out:
+	fat_move_read_unlock(sb);
+	return err;
 }
 
 static int __fat_write_inode(struct inode *inode)
@@ -999,7 +1005,10 @@ static const struct super_operations fat_sops = {
 	.put_super	= fat_put_super,
 	.statfs		= fat_statfs,
 	.shrink_partition = fat_partition_shrink,
-	.end_partition_shrink = fat_partition_shrink_end,
+	.stage_partition_done = fat_partition_stage_done,
+	.validate_partition_move = fat_validate_partition_move,
+	.stage_partition_move = fat_stage_partition_move,
+	.finish_partition_move = fat_finish_partition_move,
 	.show_options	= fat_show_options,
 };
 

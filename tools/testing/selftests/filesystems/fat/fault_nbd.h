@@ -18,6 +18,7 @@ struct fault_disk {
 	unsigned int fail_write;
 	/* If set, match only writes containing this 512-byte sector. */
 	unsigned int fail_write_sector;
+	unsigned int fail_read_sector;
 	unsigned int fail_flush;
 	unsigned int cut;
 	bool fail_after;
@@ -117,6 +118,12 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 		error = 0;
 		switch (type) {
 		case NBD_CMD_READ:
+			if (atomic_load(&disk->armed) && disk->fail_read_sector &&
+			    offset / 512 <= disk->fail_read_sector &&
+			    (offset + len) / 512 > disk->fail_read_sector) {
+				atomic_store(&disk->hit, 1);
+				error = EIO;
+			}
 			break;
 		case NBD_CMD_WRITE:
 			payload = malloc(len);
@@ -165,7 +172,7 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 		reply.error = htonl(error);
 		reply.cookie = req.cookie;
 		if (fault_io(sock, &reply, sizeof(reply), true) ||
-		    (type == NBD_CMD_READ && fault_io(sock, cache + offset, len, true)))
+		    (type == NBD_CMD_READ && !error && fault_io(sock, cache + offset, len, true)))
 			_exit(0);
 	}
 	_exit(0);

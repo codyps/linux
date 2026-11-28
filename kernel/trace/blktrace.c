@@ -638,8 +638,8 @@ static void blk_trace_setup_lba(struct blk_trace *bt,
 				struct block_device *bdev)
 {
 	if (bdev) {
-		bt->start_lba = bdev->bd_start_sect;
-		bt->end_lba = bdev->bd_start_sect + bdev_nr_sectors(bdev);
+		bt->start_lba = get_start_sect(bdev);
+		bt->end_lba = bt->start_lba + bdev_nr_sectors(bdev);
 	} else {
 		bt->start_lba = 0;
 		bt->end_lba = -1ULL;

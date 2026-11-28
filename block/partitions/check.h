@@ -28,6 +28,7 @@ typedef struct {
 	struct folio *v;
 } Sector;
 
+bool partition_overlaps(struct gendisk *disk, sector_t start, sector_t length, int skip_partno);
 void *read_part_sector(struct parsed_partitions *state, sector_t n, Sector *p);
 static inline void put_dev_sector(Sector p)
 {

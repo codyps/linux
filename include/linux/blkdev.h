@@ -844,7 +844,7 @@ void rand_initialize_disk(struct gendisk *disk);
 
 static inline sector_t get_start_sect(struct block_device *bdev)
 {
-	return bdev->bd_start_sect;
+	return READ_ONCE(bdev->bd_start_sect);
 }
 
 static inline sector_t bdev_nr_sectors(struct block_device *bdev)
@@ -1788,7 +1788,7 @@ static inline bool bdev_can_atomic_write(struct block_device *bdev)
 		return false;
 
 	if (bdev_is_partition(bdev))
-		return blk_atomic_write_start_sect_aligned(bdev->bd_start_sect,
+		return blk_atomic_write_start_sect_aligned(get_start_sect(bdev),
 							limits);
 
 	return true;

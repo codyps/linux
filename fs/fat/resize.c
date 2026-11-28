@@ -494,7 +494,7 @@ int fat_partition_shrink(struct super_block *sb, u64 size, void **cookie)
 	return err;
 }
 
-void fat_partition_shrink_end(struct super_block *sb, void *cookie)
+void fat_partition_stage_done(struct super_block *sb, void *cookie)
 {
 	struct fat_move_ctx *ctx = cookie;
 

@@ -184,7 +184,7 @@ static ssize_t part_partition_show(struct device *dev,
 static ssize_t part_start_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%llu\n", dev_to_bdev(dev)->bd_start_sect);
+	return sysfs_emit(buf, "%llu\n", get_start_sect(dev_to_bdev(dev)));
 }
 
 static ssize_t part_ro_show(struct device *dev,
@@ -405,8 +405,7 @@ out_put_disk:
 	return ERR_PTR(err);
 }
 
-static bool partition_overlaps(struct gendisk *disk, sector_t start,
-		sector_t length, int skip_partno)
+bool partition_overlaps(struct gendisk *disk, sector_t start, sector_t length, int skip_partno)
 {
 	struct block_device *part;
 	bool overlap = false;

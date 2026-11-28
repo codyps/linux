@@ -9,7 +9,7 @@ Request format
 ``FS_IOC_CHANGE_PARTITION`` takes a pointer to ``struct
 fs_partition_change`` on a descriptor for the mounted filesystem.
 It requires ``CAP_SYS_ADMIN`` and a writable mount. FAT32 VFAT
-supports shrinking a mounted GPT partition from the end.
+supports shrinking a mounted GPT partition from the end and moving it.
 
 Supply the original start and length in ``old_start`` and
 ``old_size``. Specify the desired start and length in ``new_start``
@@ -19,12 +19,14 @@ size, and both lengths must be nonzero. The geometry selects the
 operation:
 
 * A fixed start and a smaller length shrink the partition from the end.
+* A different start and the same length move the partition.
 * Identical geometry verifies or repairs the GPT copies at that geometry.
 
-Keep the start fixed. Set ``scratch_start`` and ``flags`` to zero.
+Set ``scratch_start`` and ``flags`` to zero.
 
 The kernel verifies the live partition and on-disk entry, including
-the partition UUID. Stale geometry returns ``ESTALE``. Growth is
+the partition UUID. Stale geometry returns ``ESTALE``. Growth and
+changes that move both boundaries while changing the length are
 unsupported. The partition number, type, attributes, name and UUID
 are preserved.
 
@@ -72,3 +74,35 @@ writes and successful flushes that make the preceding writes durable.
 The fault selftests use GPT images with a neighboring partition and
 check the table copies, the recovered filesystem, the live partition
 size, and the neighbor's preserved data.
+
+Nonoverlapping moves
+--------------------
+
+The source and destination must be disjoint, within both GPT usable
+ranges, and clear of every other live or on-disk partition.
+
+The FAT32 VFAT backend also requires both offsets to be aligned to the
+FAT logical sector size. It updates the hidden-sector field in the
+destination boot sectors. The filesystem must start at sector zero of
+its partition and use mirrored FATs. The backend copies the reserved
+area, FATs and allocated data with the filesystem frozen. The destination
+must be available for overwriting. Free space and bad clusters are skipped,
+and the old sectors are left in place. Existing file descriptors and
+mappings continue to refer to the same files after a successful move.
+
+The destination becomes selectable only after its filesystem is durable.
+The kernel updates both GPT copies, then changes the start of the mounted
+partition before resuming access. If an I/O error interrupts publication,
+the kernel fences the mount. Unmount it and rescan the disk before
+reopening the partition. The scan must be able to read the primary GPT
+and prefers it when valid. Before exposing an alternate-only GPT it
+flushes the disk so a subsequent power loss cannot restore the older
+primary table.
+
+Retry with the original request after reopening. If the mounted partition
+is at the old start, the kernel first reconciles both GPT copies to that
+start, then stages a fresh copy of the mounted filesystem. If the mounted
+partition is already at the destination, it repairs the GPT copies without
+recopying the filesystem. Wait for a successful move or retry before
+reusing either extent. Query the active offset using the partition
+device's ``start`` sysfs attribute, which reports units of 512 bytes.

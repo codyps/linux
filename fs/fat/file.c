@@ -223,20 +223,21 @@ static int fat_file_release(struct inode *inode, struct file *filp)
 int fat_file_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = filp->f_mapping->host;
-	struct inode *fat_inode = MSDOS_SB(inode->i_sb)->fat_inode;
+	struct super_block *sb = inode->i_sb;
+	struct inode *fat_inode = MSDOS_SB(sb)->fat_inode;
 	int err;
 
-	if (READ_ONCE(MSDOS_SB(inode->i_sb)->relocate_failed))
-		return -EIO;
+	err = fat_move_read_lock(sb);
+	if (err)
+		return err;
+
 	err = simple_fsync_noflush(filp, start, end, datasync);
-	if (err)
-		return err;
-
-	err = mmb_sync(&MSDOS_I(fat_inode)->i_metadata_bhs);
-	if (err)
-		return err;
-
-	return blkdev_issue_flush(inode->i_sb->s_bdev);
+	if (!err)
+		err = mmb_sync(&MSDOS_I(fat_inode)->i_metadata_bhs);
+	if (!err)
+		err = blkdev_issue_flush(sb->s_bdev);
+	fat_move_read_unlock(sb);
+	return err;
 }
 
 

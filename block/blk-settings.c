@@ -1046,7 +1046,7 @@ int bdev_alignment_offset(struct block_device *bdev)
 		return -1;
 	if (bdev_is_partition(bdev))
 		return queue_limit_alignment_offset(&q->limits,
-				bdev->bd_start_sect);
+				get_start_sect(bdev));
 	return q->limits.alignment_offset;
 }
 EXPORT_SYMBOL_GPL(bdev_alignment_offset);
@@ -1057,7 +1057,7 @@ unsigned int bdev_discard_alignment(struct block_device *bdev)
 
 	if (bdev_is_partition(bdev))
 		return queue_limit_discard_alignment(&q->limits,
-				bdev->bd_start_sect);
+				get_start_sect(bdev));
 	return q->limits.discard_alignment;
 }
 EXPORT_SYMBOL_GPL(bdev_discard_alignment);
