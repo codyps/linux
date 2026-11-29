@@ -432,7 +432,8 @@ int bdev_add_partition(struct gendisk *disk, int partno, sector_t start,
 	int ret;
 
 	mutex_lock(&disk->open_mutex);
-	if (test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state) ||
+	    test_bit(GD_PARTITION_MOVE_PENDING, &disk->state)) {
 		mutex_unlock(&disk->open_mutex);
 		return -EBUSY;
 	}
@@ -465,7 +466,8 @@ int bdev_del_partition(struct gendisk *disk, int partno)
 	int ret = -ENXIO;
 
 	mutex_lock(&disk->open_mutex);
-	if (test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state) ||
+	    test_bit(GD_PARTITION_MOVE_PENDING, &disk->state)) {
 		mutex_unlock(&disk->open_mutex);
 		return -EBUSY;
 	}
@@ -502,7 +504,8 @@ int bdev_resize_partition(struct gendisk *disk, int partno, sector_t start,
 	int ret = -ENXIO;
 
 	mutex_lock(&disk->open_mutex);
-	if (test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state) ||
+	    test_bit(GD_PARTITION_MOVE_PENDING, &disk->state)) {
 		mutex_unlock(&disk->open_mutex);
 		return -EBUSY;
 	}

@@ -176,6 +176,7 @@ struct gendisk {
 #define GD_ZONE_APPEND_USED		7
 #define GD_ERROR_INJECT			8
 #define GD_PARTITION_RESIZE		9
+#define GD_PARTITION_MOVE_PENDING	10
 
 	struct mutex open_mutex;	/* open/close mutex */
 	unsigned open_partitions;	/* number of open partitions */

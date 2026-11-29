@@ -697,5 +697,7 @@ struct fs_partition_change {
 };
 
 #define FS_IOC_CHANGE_PARTITION _IOW('X', 126, struct fs_partition_change)
+#define FS_PARTITION_CHANGE_JOURNAL (1ULL << 0)	/* Use a bounded move journal */
+#define FS_PARTITION_CHANGE_RECOVER (1ULL << 1)	/* Replay on an exclusive whole disk */
 
 #endif /* _UAPI_LINUX_FS_H */

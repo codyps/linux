@@ -994,7 +994,9 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
 	if (!try_module_get(disk->fops->owner))
 		goto abort_claiming;
 	ret = -EBUSY;
-	if (test_bit(GD_PARTITION_RESIZE, &disk->state) || !bdev_may_open(bdev, mode))
+	if (test_bit(GD_PARTITION_RESIZE, &disk->state) ||
+	    (bdev_is_partition(bdev) && test_bit(GD_PARTITION_MOVE_PENDING, &disk->state)) ||
+	    !bdev_may_open(bdev, mode))
 		goto put_module;
 	if (bdev_is_partition(bdev))
 		ret = blkdev_get_part(bdev, mode);

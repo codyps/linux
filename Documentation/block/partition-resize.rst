@@ -26,7 +26,12 @@ operation:
 
 Set ``scratch_start`` to zero for shrinks, nonoverlapping moves and
 identical geometry. An overlapping move requires a workspace at
-``scratch_start``. Set ``flags`` to zero.
+``scratch_start``. A zero ``flags`` value selects normal mounted
+operation, including overlapping moves that use a partition-sized
+workspace. ``FS_PARTITION_CHANGE_JOURNAL`` selects the bounded
+workspace for an overlapping move. ``FS_PARTITION_CHANGE_RECOVER``
+is used with the journal flag for recovery on an exclusive whole
+disk descriptor.
 
 The kernel verifies the live partition and on-disk entry, including
 the partition UUID. Stale geometry returns ``ESTALE``. Growth and
@@ -161,3 +166,41 @@ offset. The retry uses whichever copy was mounted, so it retains any
 writes made after reopening. Keep all three extents reserved until
 a successful move or retry. The scratch copy may contain filesystem
 data after the move.
+
+Journaled overlapping moves
+---------------------------
+
+Set ``FS_PARTITION_CHANGE_JOURNAL`` to use a fixed-size workspace. The partition length stays the same.
+Give the byte offset immediately after the primary GPT entry array
+in ``scratch_start``. For the supported GPT layout that is
+``2 * logical_sector_size + 16384``. Reserve one disk logical block
+for the journal and another 128 KiB for redo data. The entire
+workspace must be outside every partition and outside the source
+and destination. Its first logical block must be zero when starting
+a move. The remaining workspace must be available for overwriting.
+
+The kernel freezes FAT32 and persists the intent before hiding the
+affected entry in both GPTs. It copies the partition in the direction
+that keeps unprocessed data intact, with a durable checkpoint for
+each batch. If a batch could overwrite part of its own input, the
+kernel persists that batch in the redo area before writing it to
+the destination. It adjusts the hidden-sector fields in the FAT boot
+sectors, restores the entry at the new offset in both GPTs, and
+clears the journal before switching the mounted partition device.
+The device and open files remain usable after successful cutover.
+
+After a failure with an active journal, this kernel withholds the
+disk's partition mappings. Unmount the fenced filesystem if it is
+still mounted, then open the whole disk with ``O_RDWR | O_EXCL``.
+Issue ``FS_IOC_CHANGE_PARTITION`` on that descriptor with the original
+request, adding ``FS_PARTITION_CHANGE_RECOVER`` alongside
+``FS_PARTITION_CHANGE_JOURNAL``. Recovery resumes the copy and rescans
+the disk when complete. If recovery
+returns ``ENODATA``, rescan and check the partition geometry. This
+can occur when an interrupted write left the journal absent or
+when cutover and journal clearing already finished.
+
+Keep the workspace and both extents reserved until the ioctl or
+recovery succeeds. The recovery protocol assumes atomic disk logical
+block writes and flushes that make earlier writes durable. The redo
+area can retain filesystem data.

@@ -1696,6 +1696,40 @@ out:
 	return err;
 }
 
+int fat_prepare_partition_move(struct super_block *sb, u64 start,
+			       struct partition_move_fixup *fixups, void **cookie)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	struct fat_move_ctx *ctx;
+	struct buffer_head *boot;
+	u32 sectors, backup;
+	int err;
+
+	ctx = kzalloc_obj(*ctx, GFP_NOFS);
+	if (!ctx)
+		return -ENOMEM;
+	*cookie = ctx;
+	down_write(&sbi->relocate_lock);
+	boot = sb_bread(sb, 0);
+	if (!boot)
+		return -EIO;
+	err = fat_check_move_geometry(sb, boot->b_data, &sectors, &backup);
+	brelse(boot);
+	if (err)
+		return err;
+	err = fat_move_pin(sb, ctx);
+	if (err)
+		return err;
+
+	fixups[0].offset = offsetof(struct fat_boot_sector, hidden);
+	fixups[0].value = cpu_to_le32(start >> sb->s_blocksize_bits);
+	if (backup) {
+		fixups[1].offset = ((u64)backup << sb->s_blocksize_bits) + fixups[0].offset;
+		fixups[1].value = fixups[0].value;
+	}
+	return fat_drop_partition_cache(sb, ctx);
+}
+
 int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only,
 			      void **cookie)
 {

@@ -94,6 +94,7 @@
 #include <linux/sched/mm.h>
 #include "check.h"
 #include "efi.h"
+#include "gpt-move.h"
 
 /* This allows a kernel command line option 'gpt' to override
  * the test for invalid PMBR.  Not __initdata because reloading
@@ -715,6 +716,62 @@ static void utf16_le_to_7bit(const __le16 *in, unsigned int size, u8 *out)
 	}
 }
 
+/* First writable layout supported by FS_IOC_CHANGE_PARTITION. */
+#define GPT_RESIZE_ENTRIES	128
+#define GPT_RESIZE_ARRAY_SIZE	(GPT_RESIZE_ENTRIES * sizeof(gpt_entry))
+
+static u64 gpt_move_log_lba(unsigned int block_size)
+{
+	return 2 + GPT_RESIZE_ARRAY_SIZE / block_size;
+}
+
+static int gpt_move_probe(struct parsed_partitions *state, const gpt_header *gpt,
+			  const gpt_entry *ptes)
+{
+	struct gendisk *disk = state->disk;
+	unsigned int block_size = bdev_logical_block_size(disk->part0);
+	u64 lba = gpt_move_log_lba(block_size);
+	u64 end = lba + GPT_MOVE_BATCH / block_size;
+	u64 last = last_lba(disk);
+	u64 header = le64_to_cpu(gpt->my_lba);
+	unsigned int i;
+	u8 magic[sizeof_field(struct gpt_move_log, magic)];
+	int err;
+
+	if (block_size > 4096 || block_size > PAGE_SIZE ||
+	    le32_to_cpu(gpt->num_partition_entries) != GPT_RESIZE_ENTRIES ||
+	    last <= GPT_RESIZE_ARRAY_SIZE / block_size ||
+	    end >= last - GPT_RESIZE_ARRAY_SIZE / block_size ||
+	    (header != 1 && header != last) ||
+	    le64_to_cpu(gpt->partition_entry_lba) !=
+		(header == 1 ? 2 : last - GPT_RESIZE_ARRAY_SIZE / block_size))
+		return 0;
+	for (i = 0; i < GPT_RESIZE_ENTRIES; i++) {
+		if (efi_guidcmp(ptes[i].partition_type_guid, NULL_GUID) &&
+		    le64_to_cpu(ptes[i].starting_lba) <= end &&
+		    le64_to_cpu(ptes[i].ending_lba) >= lba)
+			return 0;
+	}
+
+	if (read_lba(state, lba, magic, sizeof(magic)) != sizeof(magic)) {
+		set_bit(GD_PARTITION_MOVE_PENDING, &disk->state);
+		return -EIO;
+	}
+	if (!memcmp(magic, GPT_MOVE_MAGIC, sizeof(magic))) {
+		set_bit(GD_PARTITION_MOVE_PENDING, &disk->state);
+		pr_warn("%s: GPT move interrupted, partition mappings withheld for recovery\n",
+			disk->disk_name);
+		return 1;
+	}
+	if (test_bit(GD_PARTITION_MOVE_PENDING, &disk->state)) {
+		err = blkdev_issue_flush(disk->part0);
+		if (err)
+			return err;
+		clear_bit(GD_PARTITION_MOVE_PENDING, &disk->state);
+	}
+	return 0;
+}
+
 /**
  * efi_partition - scan for GPT partitions
  * @state: disk parsed partitions
@@ -745,6 +802,16 @@ int efi_partition(struct parsed_partitions *state)
 	ret = find_valid_gpt(state, &gpt, &ptes);
 	if (ret <= 0)
 		return ret;
+
+	ret = gpt_move_probe(state, gpt, ptes);
+	if (ret) {
+		kfree(ptes);
+		kfree(gpt);
+		/* A recognized GPT with a pending move must stop other parsers. */
+		if (ret > 0)
+			seq_buf_puts(&state->pp_buf, "\n");
+		return ret;
+	}
 
 	pr_debug("GUID Partition Table is valid!  Yea!\n");
 
@@ -779,16 +846,13 @@ int efi_partition(struct parsed_partitions *state)
 	return 1;
 }
 
-/* First writable layout supported by FS_IOC_CHANGE_PARTITION. */
-#define GPT_RESIZE_ENTRIES	128
-#define GPT_RESIZE_ARRAY_SIZE	(GPT_RESIZE_ENTRIES * sizeof(gpt_entry))
-
 struct gpt_resize_copy {
 	gpt_header header;
 	gpt_entry *entries;
 	u64 start;
 	u64 end;
 	bool valid;
+	bool hidden;
 };
 
 struct gpt_resize {
@@ -804,6 +868,9 @@ struct gpt_resize {
 	u64 new_end;
 	u64 scratch_start;
 	u64 scratch_end;
+	u64 log_lba;
+	u64 log_end;
+	efi_guid_t move_type;
 	unsigned int entry;
 	struct gpt_resize_copy primary, backup;
 };
@@ -885,10 +952,12 @@ static int gpt_resize_read(struct gpt_resize *tx, struct gpt_resize_copy *copy, 
 	for (i = 0; i < GPT_RESIZE_ENTRIES; i++) {
 		gpt_entry *ent = &copy->entries[i];
 
-		if (!memchr_inv(&ent->partition_type_guid, 0, sizeof(efi_guid_t))) {
-			if (i == tx->entry)
+		if (!efi_guidcmp(ent->partition_type_guid, NULL_GUID)) {
+			if (i != tx->entry)
+				continue;
+			if (!efi_guidcmp(tx->move_type, NULL_GUID))
 				return -ESTALE;
-			continue;
+			copy->hidden = true;
 		}
 		start = le64_to_cpu(ent->starting_lba);
 		end = le64_to_cpu(ent->ending_lba);
@@ -900,6 +969,11 @@ static int gpt_resize_read(struct gpt_resize *tx, struct gpt_resize_copy *copy, 
 			efi_guid_to_str(&ent->unique_partition_guid, uuid);
 			if (strcmp(uuid, tx->partuuid))
 				return -ESTALE;
+			if (copy->hidden && start != tx->start)
+				return -EUCLEAN;
+			if (!copy->hidden && efi_guidcmp(tx->move_type, NULL_GUID) &&
+			    efi_guidcmp(tx->move_type, ent->partition_type_guid))
+				return -EUCLEAN;
 			if ((start != tx->start || end != tx->old_end) &&
 			    (start != tx->new_start || end != tx->new_end) &&
 			    (!tx->scratch_start || start != tx->scratch_start ||
@@ -910,7 +984,8 @@ static int gpt_resize_read(struct gpt_resize *tx, struct gpt_resize_copy *copy, 
 		} else if ((start <= tx->old_end && end >= tx->start) ||
 			   (start <= tx->new_end && end >= tx->new_start) ||
 			   (tx->scratch_start && start <= tx->scratch_end &&
-			    end >= tx->scratch_start)) {
+			    end >= tx->scratch_start) ||
+			   (tx->log_lba && start <= tx->log_end && end >= tx->log_lba)) {
 			return -EBUSY;
 		}
 	}
@@ -922,9 +997,11 @@ static int gpt_resize_prepare(struct gpt_resize *tx)
 {
 	struct gpt_resize_copy *p = &tx->primary, *b = &tx->backup;
 	__le64 b_start, b_end;
+	efi_guid_t b_type;
 	int err;
 
-	tx->page = alloc_page(GFP_KERNEL);
+	if (!tx->page)
+		tx->page = alloc_page(GFP_KERNEL);
 	p->entries = kmalloc(GPT_RESIZE_ARRAY_SIZE, GFP_KERNEL);
 	b->entries = kmalloc(GPT_RESIZE_ARRAY_SIZE, GFP_KERNEL);
 	if (!tx->page || !p->entries || !b->entries)
@@ -963,18 +1040,23 @@ static int gpt_resize_prepare(struct gpt_resize *tx)
 	    p->header.first_usable_lba != b->header.first_usable_lba ||
 	    p->header.last_usable_lba != b->header.last_usable_lba)
 		return -EUCLEAN;
+	b_type = b->entries[tx->entry].partition_type_guid;
 	b_start = b->entries[tx->entry].starting_lba;
 	b_end = b->entries[tx->entry].ending_lba;
+	if (efi_guidcmp(tx->move_type, NULL_GUID))
+		b->entries[tx->entry].partition_type_guid =
+			p->entries[tx->entry].partition_type_guid;
 	b->entries[tx->entry].starting_lba = p->entries[tx->entry].starting_lba;
 	b->entries[tx->entry].ending_lba = p->entries[tx->entry].ending_lba;
 	err = memcmp(p->entries, b->entries, GPT_RESIZE_ARRAY_SIZE) ? -EUCLEAN : 0;
+	b->entries[tx->entry].partition_type_guid = b_type;
 	b->entries[tx->entry].starting_lba = b_start;
 	b->entries[tx->entry].ending_lba = b_end;
 	return err;
 }
 
 static int gpt_resize_write(struct gpt_resize *tx, struct gpt_resize_copy *source,
-			    bool backup, bool repair, u64 start, u64 end)
+			    bool backup, bool repair, u64 start, u64 end, bool hidden)
 {
 	u64 header_lba = backup ? tx->last : 1;
 	u64 array_lba = gpt_resize_array_lba(tx, backup);
@@ -985,6 +1067,8 @@ static int gpt_resize_write(struct gpt_resize *tx, struct gpt_resize_copy *sourc
 	unsigned int first = repair ? 0 : n, last = repair ? tx->array_blocks : n + 1;
 	int err;
 
+	if (efi_guidcmp(tx->move_type, NULL_GUID))
+		source->entries[tx->entry].partition_type_guid = hidden ? NULL_GUID : tx->move_type;
 	source->entries[tx->entry].starting_lba = cpu_to_le64(start);
 	source->entries[tx->entry].ending_lba = cpu_to_le64(end);
 	for (n = first; n < last; n++) {
@@ -1015,35 +1099,42 @@ static int gpt_resize_write(struct gpt_resize *tx, struct gpt_resize_copy *sourc
 		dest->header = header;
 		dest->start = start;
 		dest->end = end;
+		dest->hidden = hidden;
 		dest->valid = true;
 	}
 	return err;
 }
 
-static bool gpt_resize_matches(const struct gpt_resize_copy *copy, u64 start, u64 end)
+static bool gpt_resize_matches(const struct gpt_resize_copy *copy, u64 start, u64 end,
+			       bool hidden)
 {
-	return copy->valid && copy->start == start && copy->end == end;
+	return copy->valid && copy->start == start && copy->end == end && copy->hidden == hidden;
 }
 
-static int gpt_resize_commit(struct gpt_resize *tx, u64 start, u64 end)
+static int gpt_resize_publish(struct gpt_resize *tx, u64 start, u64 end, bool hidden)
 {
 	struct gpt_resize_copy *p = &tx->primary, *b = &tx->backup;
 	int err;
 
 	/* Never overwrite the only valid copy. */
-	if (!p->valid && !gpt_resize_matches(b, start, end)) {
-		err = gpt_resize_write(tx, b, false, true, b->start, b->end);
+	if (!p->valid && !gpt_resize_matches(b, start, end, hidden)) {
+		err = gpt_resize_write(tx, b, false, true, b->start, b->end, b->hidden);
 		if (err)
 			return err;
 	}
-	if (!gpt_resize_matches(b, start, end)) {
-		err = gpt_resize_write(tx, p, true, !b->valid, start, end);
+	if (!gpt_resize_matches(b, start, end, hidden)) {
+		err = gpt_resize_write(tx, p, true, !b->valid, start, end, hidden);
 		if (err)
 			return err;
 	}
-	if (!gpt_resize_matches(p, start, end))
-		return gpt_resize_write(tx, p->valid ? p : b, false, !p->valid, start, end);
+	if (!gpt_resize_matches(p, start, end, hidden))
+		return gpt_resize_write(tx, p->valid ? p : b, false, !p->valid, start, end, hidden);
 	return 0;
+}
+
+static int gpt_resize_commit(struct gpt_resize *tx, u64 start, u64 end)
+{
+	return gpt_resize_publish(tx, start, end, false);
 }
 
 static int gpt_resize_claim(struct block_device *part, const struct gpt_resize *tx,
@@ -1060,7 +1151,8 @@ static int gpt_resize_claim(struct block_device *part, const struct gpt_resize *
 		goto out;
 	}
 	if (disk_openers(disk) != 1 || atomic_read(&part->bd_openers) != 1 ||
-	    test_bit(GD_PARTITION_RESIZE, &disk->state))
+	    test_bit(GD_PARTITION_RESIZE, &disk->state) ||
+	    test_bit(GD_PARTITION_MOVE_PENDING, &disk->state))
 		goto out;
 	start = (u64)get_start_sect(part) << SECTOR_SHIFT;
 	size = bdev_nr_bytes(part);
@@ -1080,11 +1172,147 @@ static int gpt_resize_claim(struct block_device *part, const struct gpt_resize *
 			       bdev_partno(part)))
 		goto out;
 
+	if (tx->log_lba &&
+	    partition_overlaps(disk, tx->log_lba * (tx->block_size >> SECTOR_SHIFT),
+			       (tx->block_size + GPT_MOVE_BATCH) >> SECTOR_SHIFT,
+			       bdev_partno(part)))
+		goto out;
+
 	set_bit(GD_PARTITION_RESIZE, &disk->state);
 	err = 0;
 out:
 	mutex_unlock(&disk->open_mutex);
 	return err;
+}
+
+static int gpt_move_workspace(struct gpt_resize *tx, u64 workspace)
+{
+	u64 lba = gpt_move_log_lba(tx->block_size);
+	u64 end = lba + GPT_MOVE_BATCH / tx->block_size;
+
+	if (workspace != lba * tx->block_size ||
+	    end >= gpt_resize_array_lba(tx, true) ||
+	    tx->start <= end || tx->new_start <= end)
+		return -EINVAL;
+	tx->log_lba = lba;
+	tx->log_end = end;
+	return 0;
+}
+
+static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_change *req)
+{
+	struct block_device *whole = tx->whole;
+	struct gendisk *disk = whole->bd_disk;
+	u64 old_end, new_end, scratch_end;
+	bool moving = req->old_start != req->new_start;
+	bool shrinking = req->old_size != req->new_size;
+	bool journal = req->flags & FS_PARTITION_CHANGE_JOURNAL;
+	bool overlap;
+
+	tx->block_size = bdev_logical_block_size(whole);
+	tx->array_blocks = GPT_RESIZE_ARRAY_SIZE / tx->block_size;
+	tx->last = last_lba(disk);
+	if (tx->block_size > PAGE_SIZE || tx->block_size > 4096 ||
+	    bdev_is_zoned(whole) || disk->flags & GENHD_FL_REMOVABLE)
+		return -EOPNOTSUPP;
+	if (!req->new_size || req->new_size > req->old_size ||
+	    !IS_ALIGNED(req->old_start | req->new_start | req->old_size |
+			req->new_size | req->scratch_start, tx->block_size) ||
+	    check_add_overflow(req->old_start, req->old_size, &old_end) ||
+	    check_add_overflow(req->new_start, req->new_size, &new_end) ||
+	    max(old_end, new_end) > bdev_nr_bytes(whole) ||
+	    tx->last <= 2 * tx->array_blocks + 2)
+		return -EINVAL;
+	if (moving && shrinking && new_end != old_end)
+		return -EINVAL;
+	overlap = moving && !shrinking && req->old_start < new_end &&
+		  req->new_start < old_end;
+	if (overlap != !!req->scratch_start || (journal && !overlap))
+		return -EINVAL;
+
+	tx->start = div_u64(req->old_start, tx->block_size);
+	tx->new_start = div_u64(req->new_start, tx->block_size);
+	tx->old_end = div_u64(old_end, tx->block_size) - 1;
+	tx->new_end = div_u64(new_end, tx->block_size) - 1;
+	if (journal)
+		return gpt_move_workspace(tx, req->scratch_start);
+	if (req->scratch_start) {
+		if (check_add_overflow(req->scratch_start, req->old_size, &scratch_end) ||
+		    scratch_end > bdev_nr_bytes(whole) ||
+		    (req->scratch_start < old_end && req->old_start < scratch_end) ||
+		    (req->scratch_start < new_end && req->new_start < scratch_end))
+			return -EINVAL;
+		tx->scratch_start = div_u64(req->scratch_start, tx->block_size);
+		tx->scratch_end = div_u64(scratch_end, tx->block_size) - 1;
+	}
+	return 0;
+}
+
+static void gpt_resize_free(struct gpt_resize *tx)
+{
+	invalidate_bdev(tx->whole);
+	kfree(tx->primary.entries);
+	kfree(tx->backup.entries);
+	if (tx->page)
+		__free_page(tx->page);
+}
+
+static int gpt_move_finish(struct gpt_resize *tx, struct gpt_move_log *log)
+{
+	int err;
+
+	if (log->done != log->blocks) {
+		/* Older partition readers must not expose a partially copied FAT. */
+		err = gpt_resize_publish(tx, tx->start, tx->old_end, true);
+		if (err)
+			return err;
+	}
+	err = gpt_move_copy(tx->whole, tx->log_lba, tx->page, log);
+	if (!err)
+		err = gpt_resize_commit(tx, tx->new_start, tx->new_end);
+	if (!err)
+		err = gpt_move_log_write(tx->whole, tx->log_lba, tx->page, NULL);
+	if (!err)
+		clear_bit(GD_PARTITION_MOVE_PENDING, &tx->whole->bd_disk->state);
+	return err;
+}
+
+static int gpt_move_begin(struct gpt_resize *tx, struct super_block *sb, u64 new_start,
+			  void **cookie, bool *publishing)
+{
+	struct partition_move_fixup fixups[GPT_MOVE_PATCHES] = {};
+	struct gpt_move_log log = {};
+	unsigned int i;
+	int err;
+
+	err = gpt_resize_io(tx, tx->log_lba, REQ_OP_READ);
+	if (err)
+		return err;
+	if (memchr_inv(page_address(tx->page), 0, tx->block_size))
+		return -EBUSY;
+
+	err = sb->s_op->prepare_partition_move(sb, new_start, fixups, cookie);
+	if (err)
+		return err;
+
+	memcpy(log.magic, GPT_MOVE_MAGIC, sizeof(log.magic));
+	log.disk_guid = tx->primary.header.disk_guid;
+	log.part_guid = tx->primary.entries[tx->entry].unique_partition_guid;
+	tx->move_type = tx->primary.entries[tx->entry].partition_type_guid;
+	log.part_type = tx->move_type;
+	log.old_start = cpu_to_le64(tx->start);
+	log.new_start = cpu_to_le64(tx->new_start);
+	log.blocks = cpu_to_le64(tx->old_end - tx->start + 1);
+	log.entry = cpu_to_le32(tx->entry);
+	for (i = 0; i < GPT_MOVE_PATCHES; i++) {
+		log.patch_offset[i] = cpu_to_le64(fixups[i].offset);
+		log.patch_value[i] = fixups[i].value;
+	}
+
+	*publishing = true;
+	set_bit(GD_PARTITION_MOVE_PENDING, &tx->whole->bd_disk->state);
+	err = gpt_move_log_write(tx->whole, tx->log_lba, tx->page, &log);
+	return err ?: gpt_move_finish(tx, &log);
 }
 
 static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb, u64 new_start,
@@ -1105,8 +1333,8 @@ static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb,
 		 * Both starts must resolve to the same filesystem once any
 		 * valid GPT copy advertises the new start.
 		 */
-		reuse_only = gpt_resize_matches(&tx->primary, tx->new_start, tx->new_end) ||
-			     gpt_resize_matches(&tx->backup, tx->new_start, tx->new_end);
+		reuse_only = gpt_resize_matches(&tx->primary, tx->new_start, tx->new_end, false) ||
+			     gpt_resize_matches(&tx->backup, tx->new_start, tx->new_end, false);
 		err = sb->s_op->stage_partition_front(sb, new_start, reuse_only, cookie);
 		*publishing = !err && mounted != tx->new_start;
 		return err;
@@ -1126,6 +1354,9 @@ static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb,
 	err = gpt_resize_commit(tx, active->start, active->end);
 	if (err || active->start == tx->new_start)
 		return err;
+
+	if (tx->log_lba)
+		return gpt_move_begin(tx, sb, new_start, cookie, publishing);
 
 	if (!scratch || mounted == tx->scratch_start) {
 		err = sb->s_op->stage_partition_move(sb, tx->whole, new_start, cookie);
@@ -1149,53 +1380,7 @@ static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb,
 	return sb->s_op->copy_partition_move(sb, tx->whole, scratch, new_start, *cookie);
 }
 
-static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_change *req)
-{
-	struct block_device *whole = tx->whole;
-	struct gendisk *disk = whole->bd_disk;
-	u64 old_end, new_end, scratch_end;
-	bool moving = req->old_start != req->new_start;
-	bool shrinking = req->old_size != req->new_size;
-	bool overlap;
-
-	tx->block_size = bdev_logical_block_size(whole);
-	tx->array_blocks = GPT_RESIZE_ARRAY_SIZE / tx->block_size;
-	tx->last = last_lba(disk);
-	if (tx->block_size > PAGE_SIZE || tx->block_size > 4096 ||
-	    bdev_is_zoned(whole) || disk->flags & GENHD_FL_REMOVABLE)
-		return -EOPNOTSUPP;
-	if (!req->new_size || req->new_size > req->old_size ||
-	    !IS_ALIGNED(req->old_start | req->new_start | req->old_size |
-			req->new_size | req->scratch_start, tx->block_size) ||
-	    check_add_overflow(req->old_start, req->old_size, &old_end) ||
-	    check_add_overflow(req->new_start, req->new_size, &new_end) ||
-	    max(old_end, new_end) > bdev_nr_bytes(whole) ||
-	    tx->last <= 2 * tx->array_blocks + 2)
-		return -EINVAL;
-	if (moving && shrinking && new_end != old_end)
-		return -EINVAL;
-	overlap = moving && !shrinking && req->old_start < new_end &&
-		  req->new_start < old_end;
-	if (overlap != !!req->scratch_start)
-		return -EINVAL;
-
-	tx->start = div_u64(req->old_start, tx->block_size);
-	tx->new_start = div_u64(req->new_start, tx->block_size);
-	tx->old_end = div_u64(old_end, tx->block_size) - 1;
-	tx->new_end = div_u64(new_end, tx->block_size) - 1;
-	if (req->scratch_start) {
-		if (check_add_overflow(req->scratch_start, req->old_size, &scratch_end) ||
-		    scratch_end > bdev_nr_bytes(whole) ||
-		    (req->scratch_start < old_end && req->old_start < scratch_end) ||
-		    (req->scratch_start < new_end && req->new_start < scratch_end))
-			return -EINVAL;
-		tx->scratch_start = div_u64(req->scratch_start, tx->block_size);
-		tx->scratch_end = div_u64(scratch_end, tx->block_size) - 1;
-	}
-	return 0;
-}
-
-int bdev_gpt_change_partition(struct file *file, const struct fs_partition_change *req)
+static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_change *req)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
 	struct block_device *part = sb->s_bdev;
@@ -1209,8 +1394,7 @@ int bdev_gpt_change_partition(struct file *file, const struct fs_partition_chang
 	bool front = moving && req->old_size != new_size;
 	bool changed = false, rebased = false, publishing = false;
 
-	if (file->f_op == &def_blk_fops || req->flags)
-		return -EINVAL;
+
 	if (!part || !bdev_is_partition(part) || !part->bd_meta_info ||
 	    sb->s_op->freeze_super || sb->s_op->thaw_super)
 		return -EOPNOTSUPP;
@@ -1232,6 +1416,8 @@ int bdev_gpt_change_partition(struct file *file, const struct fs_partition_chang
 	err = gpt_change_geometry(&tx, req);
 	if (err)
 		return err;
+	if (tx.log_lba && !sb->s_op->prepare_partition_move)
+		return -EOPNOTSUPP;
 	if (tx.scratch_start && !sb->s_op->copy_partition_move)
 		return -EOPNOTSUPP;
 
@@ -1294,11 +1480,7 @@ int bdev_gpt_change_partition(struct file *file, const struct fs_partition_chang
 out_nofs:
 	memalloc_nofs_restore(nofs);
 out_claim:
-	invalidate_bdev(tx.whole);
-	kfree(tx.primary.entries);
-	kfree(tx.backup.entries);
-	if (tx.page)
-		__free_page(tx.page);
+	gpt_resize_free(&tx);
 	mutex_lock(&disk->open_mutex);
 	clear_bit(GD_PARTITION_RESIZE, &disk->state);
 	mutex_unlock(&disk->open_mutex);
@@ -1307,4 +1489,114 @@ out_claim:
 out_access:
 	mnt_put_write_access(file->f_path.mnt);
 	return err;
+}
+
+static int bdev_gpt_move_recover(struct file *file, const struct fs_partition_change *req)
+{
+	struct block_device *whole = file_bdev(file);
+	struct gendisk *disk = whole->bd_disk;
+	struct gpt_resize tx = { .whole = whole };
+	struct gpt_resize_copy *active;
+	struct gpt_move_log log;
+	struct page *log_page;
+	char uuid[PARTITION_META_INFO_UUIDLTH];
+	u64 blocks;
+	int err;
+
+	if (bdev_is_partition(whole) || !(file->f_mode & FMODE_WRITE) ||
+	    !(file_to_blk_mode(file) & BLK_OPEN_EXCL))
+		return -EINVAL;
+	if (bdev_read_only(whole))
+		return -EROFS;
+	err = gpt_change_geometry(&tx, req);
+	if (err)
+		return err;
+	blocks = tx.old_end - tx.start + 1;
+
+	mutex_lock(&disk->open_mutex);
+	if (!disk_live(disk)) {
+		err = -ENXIO;
+		goto unlock;
+	}
+	if (disk_openers(disk) != 1 || test_bit(GD_PARTITION_RESIZE, &disk->state)) {
+		err = -EBUSY;
+		goto unlock;
+	}
+	set_bit(GD_PARTITION_RESIZE, &disk->state);
+	mutex_unlock(&disk->open_mutex);
+
+	log_page = alloc_page(GFP_KERNEL);
+	if (!log_page) {
+		err = -ENOMEM;
+		goto out;
+	}
+	tx.page = log_page;
+	err = sync_blockdev(whole);
+	if (!err)
+		err = blkdev_issue_flush(whole);
+	if (!err)
+		err = gpt_resize_io(&tx, tx.log_lba, REQ_OP_READ);
+	if (err)
+		goto out;
+	memcpy(&log, page_address(log_page), sizeof(log));
+	if (memcmp(log.magic, GPT_MOVE_MAGIC, sizeof(log.magic))) {
+		err = -ENODATA;
+		goto out;
+	}
+	set_bit(GD_PARTITION_MOVE_PENDING, &disk->state);
+	if (!gpt_move_log_valid(&log, tx.block_size) ||
+	    !efi_guidcmp(log.part_type, NULL_GUID) ||
+	    le32_to_cpu(log.entry) >= GPT_RESIZE_ENTRIES) {
+		err = -EUCLEAN;
+		goto out;
+	}
+	if (le64_to_cpu(log.old_start) != tx.start ||
+	    le64_to_cpu(log.new_start) != tx.new_start ||
+	    le64_to_cpu(log.blocks) != blocks) {
+		err = -ESTALE;
+		goto out;
+	}
+	tx.entry = le32_to_cpu(log.entry);
+	tx.move_type = log.part_type;
+	efi_guid_to_str(&log.part_guid, uuid);
+	tx.partuuid = uuid;
+
+	err = gpt_resize_prepare(&tx);
+	if (err)
+		goto out;
+	active = tx.primary.valid ? &tx.primary : &tx.backup;
+	if (efi_guidcmp(active->header.disk_guid, log.disk_guid) ||
+	    (le64_to_cpu(log.done) != blocks &&
+	     ((tx.primary.valid && tx.primary.start != tx.start) ||
+	      (tx.backup.valid && tx.backup.start != tx.start)))) {
+		err = -EUCLEAN;
+		goto out;
+	}
+	err = gpt_move_finish(&tx, &log);
+out:
+	gpt_resize_free(&tx);
+	mutex_lock(&disk->open_mutex);
+	clear_bit(GD_PARTITION_RESIZE, &disk->state);
+	if (!err)
+		err = bdev_disk_changed(disk, false);
+unlock:
+	mutex_unlock(&disk->open_mutex);
+	return err;
+}
+
+int bdev_gpt_change_partition(struct file *file, const struct fs_partition_change *req)
+{
+	bool recover = req->flags & FS_PARTITION_CHANGE_RECOVER;
+	bool block_file = file->f_op == &def_blk_fops;
+
+	if (req->flags & ~(FS_PARTITION_CHANGE_JOURNAL | FS_PARTITION_CHANGE_RECOVER))
+		return -EINVAL;
+	if (recover != block_file)
+		return -EINVAL;
+	if (recover) {
+		if (!(req->flags & FS_PARTITION_CHANGE_JOURNAL))
+			return -EINVAL;
+		return bdev_gpt_move_recover(file, req);
+	}
+	return bdev_gpt_change_mounted(file, req);
 }

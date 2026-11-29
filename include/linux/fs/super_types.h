@@ -80,6 +80,11 @@ enum freeze_holder {
 	FREEZE_EXCL		= (1U << 3),
 };
 
+struct partition_move_fixup {
+	u64 offset;
+	__le32 value;
+};
+
 struct super_operations {
 	struct inode *(*alloc_inode)(struct super_block *sb);
 	void (*destroy_inode)(struct inode *inode);
@@ -107,6 +112,9 @@ struct super_operations {
 	/* Copy from the durable scratch extent with the staging locks still held. */
 	int (*copy_partition_move)(struct super_block *sb, struct block_device *whole,
 				   u64 scratch, u64 start, void *cookie);
+	/* Quiesce readers and describe any byte fixups for a raw partition copy. */
+	int (*prepare_partition_move)(struct super_block *sb, u64 start,
+				      struct partition_move_fixup *fixups, void **cookie);
 	/* The old start must still resolve to the staged filesystem on success. */
 	int (*stage_partition_front)(struct super_block *sb, u64 start, bool reuse_only,
 				     void **cookie);
