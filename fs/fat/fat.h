@@ -413,7 +413,7 @@ extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 int fat_change_volume(struct file *file, const struct fat_volume_change *change);
 int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
 int fat_partition_shrink(struct super_block *sb, u64 size, void **cookie);
-int fat_partition_grow(struct super_block *sb, u64 size, bool prepare);
+int fat_partition_grow(struct super_block *sb, u64 size, bool prepare, void **cookie);
 void fat_partition_stage_done(struct super_block *sb, void *cookie);
 int fat_validate_partition_move(struct super_block *sb, u64 start);
 int fat_stage_partition_move(struct super_block *sb, struct block_device *whole,
@@ -428,6 +428,8 @@ void fat_finish_partition_move(struct super_block *sb, void *cookie, bool rebase
 bool fat_has_origin_marker(const struct fat_boot_fsinfo *info);
 int fat_front_read_locator(struct super_block *sb, const void *data, u64 *start,
 			   u32 *sector_size, u32 *vol_id, bool *partition_front);
+int fat_recover_grow(struct super_block *sb, struct buffer_head **bh, u64 volume_bytes,
+		     u32 locator_size, u32 locator_id);
 
 struct fiemap_extent_info;
 int fat_fiemap(struct inode *inode, struct fiemap_extent_info *info, u64 start, u64 len);
@@ -447,6 +449,8 @@ int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ct
 int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
 		      struct fat_move_ctx *ctx);
 int fat_relocate_front(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);
+int fat_relayout_grow(struct super_block *sb, u32 sectors, struct buffer_head *old_boot,
+		      struct fat_move_ctx *ctx, bool prepare);
 int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);
 int fat_recover_move(struct super_block *sb);
 void fat_move_unlock(struct fat_move_ctx *ctx);

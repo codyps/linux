@@ -108,3 +108,12 @@ After each injected error or power cut, they verify that every recovered
 filesystem fits on its device, that the exposed FAT entries are initialized
 in both copies, and that the original request can finish or be repeated.
 GPT growth tests also check both partition tables and the live partition size.
+
+The FAT-table growth variants select a new size beyond the original FAT
+capacity. Fault tests sample the staging and installation writes, exercise
+the writes and persistence points around selector publication and final
+cutover, and inject errors at every flush. A replay test interrupts the
+initial installation and the first recovery attempt on the same device.
+The tests verify recovered file contents, geometry and free-space counts,
+and use read-only fsck after retry. GPT variants also verify that both
+partition tables were expanded before a FAT growth record can be active.

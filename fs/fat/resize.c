@@ -4,6 +4,7 @@
 #include <linux/blkdev.h>
 #include <linux/capability.h>
 #include <linux/fs/super.h>
+#include <linux/math64.h>
 #include <linux/mount.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
@@ -161,6 +162,16 @@ static void fat_resize_set_limit(struct msdos_sb_info *sbi, u32 max_cluster,
 	sbi->prev_free = next_cluster;
 }
 
+static bool fat_grow_needs_relayout(struct super_block *sb, u64 sectors)
+{
+	struct msdos_sb_info *sbi = MSDOS_SB(sb);
+	u32 data_start = sbi->data_start - sbi->volume_start;
+	u64 entries = (u64)sbi->fat_length * sb->s_blocksize / sizeof(__le32);
+
+	return sectors > data_start &&
+	       div_u64(sectors - data_start, sbi->sec_per_clus) + FAT_START_ENT > entries;
+}
+
 static int fat_resize(struct super_block *sb, u32 sectors, struct fat_move_ctx *ctx,
 		      bool prepare)
 {
@@ -171,7 +182,7 @@ static int fat_resize(struct super_block *sb, u32 sectors, struct fat_move_ctx *
 	u32 old_sectors, clusters, max_cluster, data_start;
 	u32 start = sbi->volume_start;
 	unsigned int free_clusters, next_cluster, backup_sector;
-	bool growing;
+	bool growing, relayout = false;
 	int err = -EINVAL;
 
 	data_start = sbi->data_start - start;
@@ -199,20 +210,24 @@ static int fat_resize(struct super_block *sb, u32 sectors, struct fat_move_ctx *
 				sbi->max_cluster - FAT_START_ENT)
 		goto out;
 	clusters = (sectors - data_start) / sbi->sec_per_clus;
-	if (clusters <= MAX_FAT16 || clusters > MAX_FAT32)
+	if (clusters <= MAX_FAT16)
 		goto out;
 	max_cluster = clusters + FAT_START_ENT;
 	growing = sectors > old_sectors;
 	if (growing) {
-		if (max_cluster > BAD_FAT32 ||
-		    (u64)max_cluster > (u64)sbi->fat_length * sb->s_blocksize / sizeof(__le32) ||
-		    (!prepare && (u64)start + sectors >
-		     (bdev_nr_bytes(sb->s_bdev) >> sb->s_blocksize_bits))) {
+		if (!prepare && (((u64)start + sectors) << sb->s_blocksize_bits) >
+		    bdev_nr_bytes(sb->s_bdev)) {
+			err = -ENOSPC;
+			goto out;
+		}
+		relayout = fat_grow_needs_relayout(sb, sectors);
+		if (!relayout && max_cluster > BAD_FAT32) {
 			err = -ENOSPC;
 			goto out;
 		}
 	}
-	if (!ctx && sbi->root_cluster >= min_t(unsigned long, sbi->max_cluster, max_cluster)) {
+	if ((!ctx || growing) &&
+	    sbi->root_cluster >= min_t(unsigned long, sbi->max_cluster, max_cluster)) {
 		err = -EBUSY;
 		goto out;
 	}
@@ -263,11 +278,15 @@ static int fat_resize(struct super_block *sb, u32 sectors, struct fat_move_ctx *
 			}
 		}
 	}
+	if (relayout) {
+		err = fat_relayout_grow(sb, sectors, boot, ctx, prepare);
+		goto out;
+	}
 	if (prepare) {
 		err = 0;
 		goto out;
 	}
-	if (ctx) {
+	if (ctx && !growing) {
 		err = fat_relocate_tail(sb, max_cluster, ctx);
 		if (err)
 			goto out;
@@ -352,6 +371,7 @@ int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *
 
 enum fat_resize_op {
 	FAT_RESIZE,
+	FAT_GROW,
 	FAT_SHRINK_TAIL,
 	FAT_SHRINK_FRONT,
 	FAT_MOVE_VOLUME,
@@ -376,7 +396,7 @@ static int fat_volume_change_op(struct super_block *sb, const struct fat_volume_
 		return FAT_SHRINK_TAIL;
 	}
 	if (change->old_start == change->new_start)
-		return FAT_RESIZE;
+		return change->new_size > change->old_size ? FAT_GROW : FAT_RESIZE;
 
 	/* Starts and sizes are bounded to 32-bit sector counts above. */
 	old_end = change->old_start + change->old_size;
@@ -408,7 +428,7 @@ static int fat_apply_volume_change(struct super_block *sb,
 	if (op == FAT_MOVE_VOLUME)
 		return fat_relocate_volume(sb, change->new_start >> sb->s_blocksize_bits, ctx);
 	return fat_resize(sb, change->new_size >> sb->s_blocksize_bits,
-			  op == FAT_SHRINK_TAIL ? ctx : NULL, false);
+			  op == FAT_RESIZE ? NULL : ctx, false);
 }
 
 static int fat_resize_or_move(struct file *file, const struct fat_volume_change *change,
@@ -419,7 +439,7 @@ static int fat_resize_or_move(struct file *file, const struct fat_volume_change 
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	struct fat_move_ctx ctx = { .target = move ? file_inode(file) : NULL };
 	unsigned int nofs_flag;
-	bool relocate = op != FAT_RESIZE;
+	bool relocate;
 	int err, thaw_err;
 
 	if (!is_fat32(sbi))
@@ -436,6 +456,9 @@ static int fat_resize_or_move(struct file *file, const struct fat_volume_change 
 	if (err)
 		goto out_access;
 	down_read(&sb->s_umount);
+	relocate = op != FAT_RESIZE &&
+		   (op != FAT_GROW ||
+		    fat_grow_needs_relayout(sb, change->new_size >> sb->s_blocksize_bits));
 	if (relocate)
 		down_write(&sbi->relocate_lock);
 	if (READ_ONCE(sbi->relocate_failed)) {
@@ -560,10 +583,11 @@ int fat_partition_shrink(struct super_block *sb, u64 size, void **cookie)
 	return err;
 }
 
-int fat_partition_grow(struct super_block *sb, u64 size, bool prepare)
+int fat_partition_grow(struct super_block *sb, u64 size, bool prepare, void **cookie)
 {
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	struct fat_volume_geometry geometry;
+	struct fat_move_ctx *ctx = NULL;
 	u64 sectors = size >> sb->s_blocksize_bits;
 	int err;
 
@@ -574,15 +598,26 @@ int fat_partition_grow(struct super_block *sb, u64 size, bool prepare)
 	if (READ_ONCE(sbi->relocate_failed))
 		return -EIO;
 
+	if (!prepare && fat_grow_needs_relayout(sb, sectors)) {
+		ctx = kzalloc_obj(*ctx, GFP_NOFS);
+		if (!ctx)
+			return -ENOMEM;
+		*cookie = ctx;
+		down_write(&sbi->relocate_lock);
+	}
 	mutex_lock(&sbi->s_lock);
 	mutex_lock(&sbi->fat_lock);
 	err = fat_read_volume_geometry(sb, &geometry);
 	if (!err && (geometry.size > size || geometry.size > bdev_nr_bytes(sb->s_bdev)))
 		err = -ESTALE;
 	if (!err)
-		err = fat_resize(sb, sectors, NULL, prepare);
+		err = fat_resize(sb, sectors, ctx, prepare);
 	mutex_unlock(&sbi->fat_lock);
 	mutex_unlock(&sbi->s_lock);
+	if (ctx) {
+		fat_move_unlock(ctx);
+		up_write(&sbi->relocate_lock);
+	}
 	return err;
 }
 

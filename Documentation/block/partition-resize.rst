@@ -90,8 +90,9 @@ Growing from the end
 
 Keep the partition start fixed and set ``scratch_start`` and ``flags``
 to zero. The requested end must lie in usable GPT space clear of
-other partitions. The filesystem must fit in its existing FAT
-tables at the requested size.
+other partitions. FAT32 can enlarge its FAT tables when the requested
+size exceeds their capacity, subject to the staging-space requirements
+described in :doc:`../filesystems/vfat`.
 
 While the filesystem is frozen, the kernel checks whether FAT32 can
 grow, then updates and flushes the backup and primary GPT copies.
@@ -103,6 +104,8 @@ If FAT32 growth fails after publication, the larger partition stays
 in place and can hold either filesystem size. Retry with the original
 request to reconcile both GPT copies and finish growing FAT32. Reopen
 the volume first if the filesystem boot sector update was uncertain.
+If a FAT-table growth record was published, reopening the enlarged
+partition writable completes FAT32 recovery before the retry.
 The same sector-atomic write and flush assumptions apply to growth.
 
 Shrinking from the front

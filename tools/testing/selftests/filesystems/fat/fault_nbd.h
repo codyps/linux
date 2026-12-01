@@ -14,6 +14,8 @@ struct fault_disk {
 	atomic_uint writes;
 	atomic_uint flushes;
 	atomic_uint persists;
+	atomic_uint grow_publish_write;
+	atomic_uint grow_publish_persist;
 	atomic_int hit;
 	unsigned int fail_write;
 	/* If set, match only writes containing this 512-byte sector. */
@@ -63,6 +65,8 @@ static int fault_persist(struct fault_disk *disk, int image, const char *cache,
 	    (!disk->host_cache && fsync(image)))
 		return -1;
 	dirty[sector] = 0;
+	if (atomic_load(&disk->armed) && !memcmp(cache + sector * 512, "FATGRW01", 8))
+		atomic_store(&disk->grow_publish_persist, atomic_load(&disk->persists) + 1);
 	fault_checkpoint(disk);
 	return 0;
 }
@@ -131,6 +135,8 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 				_exit(1);
 			index = atomic_load(&disk->armed) ?
 				atomic_fetch_add(&disk->writes, 1) + 1 : 0;
+			if (index && len >= 8 && !memcmp(payload, "FATGRW01", 8))
+				atomic_store(&disk->grow_publish_write, index);
 			fail = index && disk->fail_write && index >= disk->fail_write &&
 				(disk->persistent || !atomic_load(&disk->hit));
 			if (disk->fail_write_sector)

@@ -1449,7 +1449,7 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 				err = gpt_stage_start_change(&tx, sb, new_start, front,
 							     &cookie, &publishing);
 			else if (growing)
-				err = sb->s_op->grow_partition(sb, new_size, true);
+				err = sb->s_op->grow_partition(sb, new_size, true, &cookie);
 			else
 				err = sb->s_op->shrink_partition(sb, new_size, &cookie);
 		}
@@ -1482,7 +1482,7 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 		if (sb_rdonly(sb) || bdev_read_only(part) || bdev_read_only(tx.whole))
 			err = -EROFS;
 		else
-			err = sb->s_op->grow_partition(sb, new_size, false);
+			err = sb->s_op->grow_partition(sb, new_size, false, &cookie);
 		up_read(&sb->s_umount);
 	}
 	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);

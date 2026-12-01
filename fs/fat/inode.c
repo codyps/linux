@@ -1616,7 +1616,7 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 	struct msdos_sb_info *sbi;
 	u16 logical_sector_size;
 	u32 total_sectors, total_clusters, fat_clusters, rootdir_sectors;
-	u32 dir_start, data_start, locator_size, locator_id;
+	u32 dir_start, data_start, locator_size = 0, locator_id = 0;
 	u64 volume_bytes;
 	long error;
 	char buf[50];
@@ -1696,6 +1696,12 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 			error = -EIO;
 			goto out_fail;
 		}
+	}
+
+	error = fat_recover_grow(sb, &bh, volume_bytes, locator_size, locator_id);
+	if (error) {
+		brelse(bh);
+		goto out_fail;
 	}
 
 	error = fat_read_bpb(sb, (struct fat_boot_sector *)bh->b_data, silent,

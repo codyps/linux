@@ -381,10 +381,10 @@ cover the requested end, and the added range must be available to FAT32.
 Use ``FS_IOC_CHANGE_PARTITION`` for coordinated growth of the filesystem
 and its GPT partition.
 
-The larger volume must fit in the existing FATs. The driver preserves
-the FAT size, cluster size, and data offset. Insufficient space in the
-device or FATs returns ``ENOSPC``. The driver rejects live FAT chains that
-refer to clusters beyond the old end.
+Growth within the existing FATs preserves the FAT size, cluster size,
+and data offset. Insufficient space in the device returns ``ENOSPC``.
+The driver rejects live FAT chains that refer to clusters beyond the
+old end.
 
 The driver freezes writes, initializes the newly addressable entries
 in every FAT copy, and flushes those entries before publishing the
@@ -396,6 +396,47 @@ An interrupted grow can leave either length active on the next mount.
 After an uncertain boot sector update, reopen the volume and retry the
 original request. If the grow reached the primary boot sector, the new
 clusters are already initialized and the same request succeeds.
+
+Enlarging the FAT tables
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+When the existing FATs cannot address the requested size, the driver
+enlarges them at their existing start and moves the data area forward.
+The volume start and cluster size stay fixed. The driver keeps file data
+at its current sectors where possible, copies data that would be overwritten,
+and makes updated copies of directories. Readers and writers pause during
+the layout change. Open file and directory descriptors and file mappings
+remain usable after cutover.
+
+This path requires a VFAT mount without the ``nfs`` option, mirrored
+FATs, and the same cluster relocation prerequisites as tail evacuation.
+It needs a contiguous free cluster run for one enlarged FAT and one boot
+sector, as well as free space for relocated data and directory copies.
+The run can use space inside the old volume or in the added range.
+Insufficient staging space returns ``ENOSPC``.
+
+After flushing the new data locations, directory copies and staged FAT,
+the driver publishes the ``FATGRW01`` record at the old boot sector.
+The record identifies the scratch run and checksums the staged FAT and boot
+sector. The driver keeps the record durable while installing all FAT mirrors,
+FSInfo and the backup boot sector. It flushes those writes before replacing
+the record with the ordinary larger FAT32 boot sector. The scratch clusters
+are available for allocation after cutover.
+
+The record contains the eight-byte magic followed by eight little-endian
+32-bit fields. They hold the logical sector size in bytes, volume start,
+new volume length, scratch start, free-cluster count, boot sector CRC32,
+FAT image CRC32, and a CRC32 of the preceding record bytes. Starts and
+length are in filesystem logical sectors relative to the mounted device.
+The scratch run stores the boot sector followed by the FAT image. CRC32
+uses an all-ones seed and no final XOR.
+
+Before the record is published, an interrupted grow leaves the old layout
+active. After publication, a writable mount with this driver verifies the
+staged metadata and completes installation. A read-only mount with a pending
+record returns ``EROFS``. Use this driver to complete recovery before opening
+the volume with other FAT implementations or repair tools. The same
+atomic-sector and successful-flush assumptions apply.
 
 
 Regular file defragmentation
