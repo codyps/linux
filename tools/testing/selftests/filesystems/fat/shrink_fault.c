@@ -31,6 +31,7 @@
 #define TABLE_GROW_SIZE (IMAGE_SIZE + (256ULL << 10))
 #define FRONT_START (8ULL << 20)
 #define FRONT_GROW_BYTES (256ULL << 10)
+#define BOTH_REAR_BYTES (512ULL << 10)
 #define VOLUME_OFFSET (144ULL << 20)
 
 FIXTURE(shrink_fault) {
@@ -42,6 +43,7 @@ FIXTURE(shrink_fault) {
 	unsigned long command;
 	uint64_t gpt_capacity;
 	uint64_t gpt_start, gpt_target, gpt_neighbor, gpt_size;
+	uint64_t gpt_new_size;
 	struct fat_volume_change change;
 	struct fat_move_clusters move;
 	int image_fd;
@@ -56,6 +58,7 @@ FIXTURE(shrink_fault) {
 	bool grow;
 	bool grow_tables;
 	bool front_grow;
+	bool both_ends;
 	bool mounted;
 	bool owned;
 	struct fault_disk *disk;
@@ -82,6 +85,9 @@ FIXTURE_VARIANT(shrink_fault) {
 	bool grow;
 	bool grow_tables;
 	bool front_grow;
+	bool both_ends;
+	bool head_grow;
+	bool tail_grow;
 };
 
 FIXTURE_VARIANT_ADD(shrink_fault, volatile_cache) {};
@@ -125,6 +131,30 @@ FIXTURE_VARIANT_ADD(shrink_fault, front_grow_reverse) {
 
 FIXTURE_VARIANT_ADD(shrink_fault, front_grow_through) {
 	.front_grow = true, .directory = true, .write_through = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, both_in_cache) {
+	.both_ends = true, .directory = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, both_out_reverse) {
+	.both_ends = true, .head_grow = true, .tail_grow = true, .reverse = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_both_in_cache) {
+	.gpt = true, .both_ends = true, .directory = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_both_out_reverse) {
+	.gpt = true, .both_ends = true, .head_grow = true, .tail_grow = true, .reverse = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_head_out_through) {
+	.gpt = true, .both_ends = true, .head_grow = true, .write_through = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_tail_out_cache) {
+	.gpt = true, .both_ends = true, .tail_grow = true, .directory = true,
 };
 
 FIXTURE_VARIANT_ADD(shrink_fault, volume_cache) { .volume = true, .directory = true };
@@ -353,7 +383,17 @@ static uint64_t gpt_length_at(struct __test_metadata *_metadata,
 	} else {
 		ASSERT_EQ(GPT_OFFSET / 512, start);
 	}
-	if (self->gpt_front && start == GPT_FRONT_OFFSET / 512) {
+	if (self->both_ends) {
+		uint64_t old_end = self->gpt_start + self->gpt_size;
+		uint64_t new_end = self->gpt_target + self->gpt_new_size;
+		uint64_t cover_start = self->gpt_start < self->gpt_target ?
+			self->gpt_start : self->gpt_target;
+		uint64_t cover_end = old_end > new_end ? old_end : new_end;
+
+		ASSERT_TRUE((start * 512 == self->gpt_start && (end + 1) * 512 == old_end) ||
+			    (start * 512 == self->gpt_target && (end + 1) * 512 == new_end) ||
+			    (start * 512 == cover_start && (end + 1) * 512 == cover_end));
+	} else if (self->gpt_front && start == GPT_FRONT_OFFSET / 512) {
 		ASSERT_EQ((GPT_OFFSET + IMAGE_SIZE) / 512 - 1, end);
 	} else if (self->front_grow) {
 		ASSERT_EQ(self->gpt_neighbor / 512 - 1, end);
@@ -483,7 +523,7 @@ FIXTURE_TEARDOWN(shrink_fault)
 
 static unsigned char expected_byte(struct _test_data_shrink_fault *self, unsigned int offset)
 {
-	if (self->gpt_front || self->gpt_overlap || self->front_grow ||
+	if (self->gpt_front || self->gpt_overlap || self->front_grow || self->both_ends ||
 	    self->command == FAT_IOCTL_MOVE_CLUSTERS ||
 	    self->change.old_start != self->change.new_start)
 		return 0xa5 ^ (offset / 512);
@@ -499,7 +539,9 @@ static struct fs_partition_change gpt_request(const struct _test_data_shrink_fau
 		.new_size = self->gpt_size,
 	};
 
-	if (self->gpt_front)
+	if (self->both_ends)
+		req.new_size = self->gpt_new_size;
+	else if (self->gpt_front)
 		req.new_size = GPT_FRONT_SIZE;
 	else if (self->front_grow)
 		req.new_size += FRONT_GROW_BYTES;
@@ -673,7 +715,7 @@ static void start_disk(struct __test_metadata *_metadata,
 	const char *device = self->nbd;
 	bool staged = variant->front || variant->volume || variant->gpt_move ||
 		variant->gpt_front || variant->gpt_overlap || variant->gpt_journal ||
-		variant->grow_tables || variant->front_grow;
+		variant->grow_tables || variant->front_grow || variant->both_ends;
 
 	ASSERT_EQ(0, ftruncate(self->image_fd, 0));
 	self->gpt_front = variant->gpt_front;
@@ -682,6 +724,7 @@ static void start_disk(struct __test_metadata *_metadata,
 	self->grow = variant->grow;
 	self->grow_tables = variant->grow_tables;
 	self->front_grow = variant->front_grow;
+	self->both_ends = variant->both_ends;
 	if (variant->gpt) {
 		capacity = GPT_DISK_SIZE;
 		self->gpt_size = IMAGE_SIZE;
@@ -711,6 +754,20 @@ static void start_disk(struct __test_metadata *_metadata,
 			self->gpt_size = GPT_JOURNAL_IMAGE;
 			self->gpt_neighbor = high + self->gpt_size;
 			capacity = self->gpt_neighbor + (1UL << 20);
+		}
+		if (variant->both_ends) {
+			uint64_t new_end;
+
+			self->gpt_start += FRONT_GROW_BYTES;
+			self->gpt_target = variant->head_grow ?
+				self->gpt_start - FRONT_GROW_BYTES :
+				self->gpt_start + FRONT_GROW_BYTES;
+			self->gpt_neighbor = self->gpt_start + self->gpt_size;
+			new_end = variant->tail_grow ? self->gpt_neighbor + BOTH_REAR_BYTES :
+				self->gpt_neighbor - BOTH_REAR_BYTES;
+			self->gpt_new_size = new_end - self->gpt_target;
+			if (variant->tail_grow)
+				self->gpt_neighbor = new_end;
 		}
 		self->gpt_capacity = capacity;
 		ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
@@ -759,6 +816,10 @@ static void start_disk(struct __test_metadata *_metadata,
 		if (variant->grow_tables) {
 			self->change.new_size = TABLE_GROW_SIZE;
 			capacity = TABLE_GROW_SIZE;
+		}
+		if (variant->both_ends && !variant->head_grow) {
+			self->change.new_start = FRONT_GROW_BYTES;
+			self->change.new_size = IMAGE_SIZE - FRONT_GROW_BYTES - BOTH_REAR_BYTES;
 		}
 		ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
 	}
@@ -837,7 +898,8 @@ static void start_disk(struct __test_metadata *_metadata,
 	for (unsigned int i = 0; i < sizeof(data); i++)
 		data[i] = expected_byte(self, i);
 	ASSERT_EQ(sizeof(data), write(fd, data, sizeof(data)));
-	if (variant->gpt && !variant->grow && !variant->grow_tables && !variant->front_grow) {
+	if ((variant->gpt && !variant->grow && !variant->grow_tables && !variant->front_grow) ||
+	    variant->both_ends) {
 		uint32_t data_start = le16toh(self->boot.reserved) +
 			self->boot.fats * le32toh(self->boot.fat32.length);
 		struct fat_move_clusters tail = {
@@ -859,7 +921,7 @@ static void start_disk(struct __test_metadata *_metadata,
 	close(fd);
 	ASSERT_EQ(0, syncfs(self->mount_fd));
 	ASSERT_EQ(0, fsync(self->nbd_fd));
-	if (variant->front_grow && !variant->gpt) {
+	if ((variant->front_grow || (variant->both_ends && variant->head_grow)) && !variant->gpt) {
 		struct fat_volume_change setup = {
 			.old_size = IMAGE_SIZE,
 			.new_start = FRONT_START,
@@ -871,6 +933,16 @@ static void start_disk(struct __test_metadata *_metadata,
 		self->change.old_size = setup.new_size;
 		self->change.new_start = setup.new_start - FRONT_GROW_BYTES;
 		self->change.new_size = setup.new_size + FRONT_GROW_BYTES;
+		if (variant->both_ends) {
+			setup.old_start = setup.new_start;
+			setup.old_size = setup.new_size;
+			setup.new_size -= BOTH_REAR_BYTES;
+			setup.flags = FAT_VOLUME_CHANGE_RELOCATE_TAIL;
+			ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_CHANGE_VOLUME, &setup));
+			self->change.old_size = setup.new_size;
+			self->change.new_start = 0;
+			self->change.new_size = IMAGE_SIZE;
+		}
 		return;
 	}
 	if (self->change.old_start) {
@@ -1217,8 +1289,8 @@ static void recover_gpt_start_change(struct __test_metadata *_metadata,
 	self->loop = -1;
 }
 
-static void recover_front_growth(struct __test_metadata *_metadata,
-				 struct _test_data_shrink_fault *self, bool completed)
+static void recover_relayout(struct __test_metadata *_metadata,
+			     struct _test_data_shrink_fault *self, bool completed)
 {
 	struct fs_partition_change req = gpt_request(self);
 	struct fat_volume_geometry geometry;
@@ -1228,13 +1300,18 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 	unsigned char block[512];
 	char device[32], data[8192], cmd[160];
 	bool gpt = self->command == FS_IOC_CHANGE_PARTITION;
+	bool published = self->both_ends && atomic_load(&self->disk->grow_publish_persist);
 	uint64_t primary_start = 0, backup_start = 0, selected = 0, length;
-	uint64_t expected_start, final_start, end;
-	uint64_t primary, backup;
-	bool bridge, pending;
+	uint64_t expected_start, initial_start, initial_size, final_start, final_size, end;
+	uint64_t primary = 0, backup = 0;
+	bool bridge, located, pending;
 	int fd;
 
 	stop_disk(self);
+	initial_start = gpt ? req.old_start : self->change.old_start;
+	initial_size = gpt ? req.old_size : self->change.old_size;
+	final_start = gpt ? req.new_start : self->change.new_start;
+	final_size = gpt ? req.new_size : self->change.new_size;
 	if (gpt) {
 		primary = gpt_length_at(_metadata, self, false, &primary_start);
 		backup = gpt_length_at(_metadata, self, true, &backup_start);
@@ -1242,7 +1319,8 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 		selected = primary ? primary_start : backup_start;
 		length = primary ? primary : backup;
 		ASSERT_TRUE(selected == req.old_start || selected == req.new_start);
-		ASSERT_EQ(self->gpt_neighbor, selected + length);
+		if (!self->both_ends)
+			ASSERT_EQ(self->gpt_neighbor, selected + length);
 		bind_gpt(_metadata, self, self->image_fd, false, device, sizeof(device));
 		check_gpt_start(_metadata, self, selected);
 		fd = open(device, O_RDONLY);
@@ -1258,23 +1336,34 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 	}
 	ASSERT_EQ(sizeof(block), pread(self->image_fd, block, sizeof(block), selected));
 	bridge = gpt && !memcmp(block, "FATGPG01", 8);
+	located = !memcmp(block, gpt ? "FATGPT01" : "FATFRN01", 8);
+	pending = !memcmp(block, "FATRSZ01", 8) || !memcmp(block, "FATRSG01", 8);
 	expected_start = 0;
-	if (bridge || !gpt) {
-		if (!gpt)
-			ASSERT_EQ(0, memcmp(block, "FATFRN01", 8));
+	if (bridge || located) {
 		expected_start = (uint64_t)get32(block + 8) * 512;
-		if (gpt) {
+		if (bridge) {
 			ASSERT_EQ(req.new_start, selected);
 			ASSERT_EQ(FRONT_GROW_BYTES, expected_start);
-		} else {
-			ASSERT_TRUE(expected_start == self->change.old_start ||
-				    expected_start == self->change.new_start);
 		}
 		ASSERT_EQ(sizeof(block), pread(self->image_fd, block, sizeof(block),
 					       selected + expected_start));
+	} else if (pending) {
+		expected_start = (uint64_t)get32(block + 12) * 512;
 	}
-	pending = !memcmp(block, "FATFGW01", 8);
-	if (gpt && selected == req.new_start && !bridge) {
+	pending |= !memcmp(block, "FATFGW01", 8);
+	if (gpt && self->both_ends && pending) {
+		uint64_t cover_start = req.old_start < req.new_start ?
+			req.old_start : req.new_start;
+		uint64_t old_end = req.old_start + req.old_size;
+		uint64_t new_end = req.new_start + req.new_size;
+		uint64_t cover_size = (old_end > new_end ? old_end : new_end) - cover_start;
+
+		ASSERT_EQ(cover_start, primary_start);
+		ASSERT_EQ(cover_start, backup_start);
+		ASSERT_EQ(cover_size, primary);
+		ASSERT_EQ(cover_size, backup);
+	}
+	if (gpt && !self->both_ends && selected == req.new_start && !bridge) {
 		ASSERT_EQ(req.new_start, primary_start);
 		ASSERT_EQ(req.new_start, backup_start);
 	}
@@ -1289,10 +1378,15 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 	ASSERT_LE(0, self->mount_fd);
 	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
 	ASSERT_EQ(expected_start, geometry.start);
-	ASSERT_EQ(length, geometry.start + geometry.size);
-	if (completed) {
-		ASSERT_EQ(gpt ? req.new_size : self->change.new_size, geometry.size);
-		ASSERT_EQ(gpt ? req.new_start : self->change.new_start, selected + geometry.start);
+	ASSERT_LE(geometry.start + geometry.size, length);
+	ASSERT_TRUE((selected + geometry.start == initial_start && geometry.size == initial_size) ||
+		    (selected + geometry.start == final_start && geometry.size == final_size));
+	if (completed || published) {
+		ASSERT_EQ(final_size, geometry.size);
+		ASSERT_EQ(final_start, selected + geometry.start);
+	} else if (self->both_ends) {
+		ASSERT_EQ(initial_size, geometry.size);
+		ASSERT_EQ(initial_start, selected + geometry.start);
 	}
 	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot),
 				      selected + geometry.start));
@@ -1304,7 +1398,7 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 	ASSERT_EQ(sizeof(data), pread(fd, data, sizeof(data), 0));
 	for (unsigned int i = 0; i < sizeof(data); i++)
 		ASSERT_EQ(expected_byte(self, i), (unsigned char)data[i]);
-	if (bridge) {
+	if (bridge && !self->both_ends) {
 		struct fat_volume_change direct = {
 			.old_start = geometry.start,
 			.old_size = geometry.size,
@@ -1328,7 +1422,6 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 	ASSERT_EQ(0, umount(self->mountpoint));
 	self->mounted = false;
 
-	final_start = gpt ? req.new_start : self->change.new_start;
 	ASSERT_EQ(sizeof(boot), pread(self->image_fd, &boot, sizeof(boot), final_start));
 	ASSERT_EQ(geometry.size / 512, le32toh(boot.total_sect));
 	if (gpt) {
@@ -1341,7 +1434,8 @@ static void recover_front_growth(struct __test_metadata *_metadata,
 					       self->gpt_neighbor));
 		for (unsigned int i = 0; i < sizeof(block); i++)
 			ASSERT_EQ(0x9e, block[i]);
-		ASSERT_GT(le32toh(boot.fat32.length), le32toh(self->boot.fat32.length));
+		if (!self->both_ends || final_size > initial_size + FRONT_GROW_BYTES)
+			ASSERT_GT(le32toh(boot.fat32.length), le32toh(self->boot.fat32.length));
 	} else {
 		loop.lo_offset = final_start;
 		loop.lo_sizelimit = geometry.size;
@@ -1377,8 +1471,8 @@ static void recover_disk(struct __test_metadata *_metadata,
 	bool pending;
 	int fd, check_fd;
 
-	if (self->front_grow) {
-		recover_front_growth(_metadata, self, completed);
+	if (self->front_grow || self->both_ends) {
+		recover_relayout(_metadata, self, completed);
 		return;
 	}
 	if (self->command == FS_IOC_CHANGE_PARTITION) {
@@ -1532,7 +1626,7 @@ static void run_faults(struct __test_metadata *_metadata,
 	bool persistent = mode == PERSISTENT_WRITE_ERROR || mode == PERSISTENT_FLUSH_ERROR;
 	bool staged = variant->front || variant->volume || variant->gpt_move ||
 		variant->gpt_front || variant->gpt_overlap || variant->gpt_journal ||
-		variant->grow_tables || variant->front_grow;
+		variant->grow_tables || variant->front_grow || variant->both_ends;
 
 	/* Discover the operation's I/O boundaries; never depend on fixed counts. */
 	start_disk(_metadata, self, variant);
@@ -1544,7 +1638,7 @@ static void run_faults(struct __test_metadata *_metadata,
 	writes = atomic_load(&self->disk->writes);
 	flushes = atomic_load(&self->disk->flushes);
 	persists = atomic_load(&self->disk->persists);
-	if (variant->grow_tables || variant->front_grow) {
+	if (variant->grow_tables || variant->front_grow || variant->both_ends) {
 		publish = mode == POWER_CUT ? atomic_load(&self->disk->grow_publish_persist) :
 			  atomic_load(&self->disk->grow_publish_write);
 		ASSERT_GT(publish, 0);
@@ -1560,6 +1654,8 @@ static void run_faults(struct __test_metadata *_metadata,
 		((variant->gpt_move || variant->gpt_overlap) && mode == POWER_CUT ? 9 : 3);
 	if (variant->grow_tables || variant->front_grow)
 		tail = 7;
+	if (variant->both_ends)
+		tail = 12;
 	metadata = le16toh(self->boot.reserved) +
 		self->boot.fats * le32toh(self->boot.fat32.length);
 	for (unsigned int step = 1; step <= limit; step++) {
@@ -1630,7 +1726,8 @@ static void run_faults(struct __test_metadata *_metadata,
 
 			/* A failure during GPT publication must fence the mount. */
 			if (((variant->gpt_move || variant->gpt_overlap) && step + 3 >= limit) ||
-			    (variant->gpt_front && step + 4 >= limit)) {
+			    (variant->gpt_front && step + 4 >= limit) ||
+			    (variant->both_ends && atomic_load(&self->disk->grow_publish_write))) {
 				ASSERT_EQ(-1, ret);
 				ASSERT_EQ(EIO, errno);
 				ASSERT_EQ(-1, pwrite(live_fd, "?", 1, 0));
@@ -1780,7 +1877,7 @@ TEST_F_TIMEOUT(shrink_fault, gpt_live_contract, 180)
 	if (!variant->gpt || variant->gpt_move || variant->gpt_front ||
 	    variant->gpt_overlap || variant->gpt_journal ||
 	    variant->grow || variant->grow_tables || variant->front_grow ||
-	    variant->reverse || variant->write_through)
+	    variant->both_ends || variant->reverse || variant->write_through)
 		SKIP(return, "requires the GPT volatile cache variant");
 	start_disk(_metadata, self, variant);
 	snprintf(whole, sizeof(whole), "/dev/loop%d", self->loop);
@@ -1869,7 +1966,7 @@ TEST_F_TIMEOUT(shrink_fault, gpt_grow_live_contract, 180)
 	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
 	ASSERT_EQ(EBUSY, errno);
 	req.new_size = TABLE_GROW_SIZE;
-	req.new_start += 512;
+	req.new_start++;
 	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
 	ASSERT_EQ(EINVAL, errno);
 	ASSERT_EQ(GROW_OLD_SIZE, gpt_length(_metadata, self, false));
@@ -1903,17 +2000,26 @@ TEST_F_TIMEOUT(shrink_fault, gpt_grow_live_contract, 180)
 	recover_gpt(_metadata, self, true);
 }
 
-TEST_F_TIMEOUT(shrink_fault, grow_tables_replay_retry, 180)
+static void check_relayout_replay_retry(struct __test_metadata *_metadata,
+					struct _test_data_shrink_fault *self,
+					const struct _fixture_variant_shrink_fault *variant)
 {
 	char part[32], magic[8], byte;
 	const char *device = self->nbd;
+	const char *record = "FATGRW01";
 	struct fat_volume_geometry geometry;
-	uint64_t offset = variant->gpt ? GPT_OFFSET : 0;
+	uint64_t offset, target, size;
 	int fd;
 
-	if (!variant->grow_tables || variant->reverse || variant->write_through)
-		SKIP(return, "requires FAT table growth with volatile cache");
 	start_disk(_metadata, self, variant);
+	offset = variant->gpt ? self->gpt_start : 0;
+	target = offset;
+	size = TABLE_GROW_SIZE;
+	if (variant->both_ends) {
+		target = variant->gpt ? self->gpt_target : self->change.new_start;
+		size = variant->gpt ? self->gpt_new_size : self->change.new_size;
+		record = variant->gpt ? "FATRSG01" : "FATRSZ01";
+	}
 	if (variant->gpt) {
 		snprintf(part, sizeof(part), "/dev/loop%dp1", self->loop);
 		device = part;
@@ -1921,7 +2027,7 @@ TEST_F_TIMEOUT(shrink_fault, grow_tables_replay_retry, 180)
 	fd = openat(self->mount_fd, self->data_path, O_RDONLY);
 	ASSERT_LE(0, fd);
 	self->disk->fail_write = 1;
-	self->disk->fail_write_sector = offset / 512 + le16toh(self->boot.reserved);
+	self->disk->fail_write_sector = target / 512 + le16toh(self->boot.reserved);
 	atomic_store(&self->disk->armed, 1);
 	ASSERT_EQ(-1, run_operation(self, fd));
 	ASSERT_EQ(EIO, errno);
@@ -1934,7 +2040,7 @@ TEST_F_TIMEOUT(shrink_fault, grow_tables_replay_retry, 180)
 	ASSERT_EQ(0, umount(self->mountpoint));
 	self->mounted = false;
 	ASSERT_EQ(sizeof(magic), pread(self->image_fd, magic, sizeof(magic), offset));
-	ASSERT_EQ(0, memcmp(magic, "FATGRW01", sizeof(magic)));
+	ASSERT_EQ(0, memcmp(magic, record, sizeof(magic)));
 
 	/* Interrupt the first replay as well, then reopen the very same device. */
 	self->disk->fail_write = atomic_load(&self->disk->writes) + 1;
@@ -1948,9 +2054,26 @@ TEST_F_TIMEOUT(shrink_fault, grow_tables_replay_retry, 180)
 	self->mount_fd = open(self->mountpoint, O_RDONLY | O_DIRECTORY);
 	ASSERT_LE(0, self->mount_fd);
 	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
-	ASSERT_EQ(0, geometry.start);
-	ASSERT_EQ(TABLE_GROW_SIZE, geometry.size);
+	ASSERT_EQ(target - offset, geometry.start);
+	ASSERT_EQ(size, geometry.size);
+	if (variant->both_ends)
+		ASSERT_EQ(0, run_operation(self, -1));
 	recover_disk(_metadata, self, true, true);
+}
+
+TEST_F_TIMEOUT(shrink_fault, grow_tables_replay_retry, 180)
+{
+	if (!variant->grow_tables || variant->reverse || variant->write_through)
+		SKIP(return, "requires FAT table growth with volatile cache");
+	check_relayout_replay_retry(_metadata, self, variant);
+}
+
+TEST_F_TIMEOUT(shrink_fault, both_ends_replay_retry, 180)
+{
+	if (!variant->both_ends || variant->head_grow || variant->tail_grow ||
+	    variant->reverse || variant->write_through)
+		SKIP(return, "requires shrinking both ends with volatile cache");
+	check_relayout_replay_retry(_metadata, self, variant);
 }
 
 TEST_F_TIMEOUT(shrink_fault, gpt_move_live_contract, 180)
@@ -2196,20 +2319,32 @@ TEST_F_TIMEOUT(shrink_fault, gpt_move_rescan_read_error, 180)
 	recover_gpt_start_change(_metadata, self, false);
 }
 
-TEST_F_TIMEOUT(shrink_fault, gpt_front_growth_live, 180)
+TEST_F_TIMEOUT(shrink_fault, gpt_resize_ends_live, 180)
 {
 	struct fs_partition_change req, invalid;
 	struct fat_volume_geometry geometry;
 	struct stat before, after;
 	char *mapped, byte;
 	int fd;
+	bool front = variant->front_grow && !variant->reverse && !variant->write_through;
 
-	if (!variant->gpt || !variant->front_grow || variant->reverse || variant->write_through)
-		SKIP(return, "requires GPT front growth with volatile cache");
+	if (!variant->gpt || (!variant->both_ends && !front))
+		SKIP(return, "requires GPT front growth or resize at both ends");
 	start_disk(_metadata, self, variant);
 	req = gpt_request(self);
+	if (variant->both_ends) {
+		invalid = req;
+		invalid.new_size = self->gpt_neighbor - req.new_start + 512;
+		ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &invalid));
+		ASSERT_EQ(EBUSY, errno);
+		invalid.new_start = req.old_start - FRONT_GROW_BYTES;
+		invalid.new_size = 16ULL << 20;
+		ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &invalid));
+		ASSERT_EQ(ENOSPC, errno);
+		check_gpt_start(_metadata, self, req.old_start);
+	}
 	invalid = req;
-	invalid.new_size -= 512;
+	invalid.new_size--;
 	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &invalid));
 	ASSERT_EQ(EINVAL, errno);
 
@@ -2236,7 +2371,7 @@ TEST_F_TIMEOUT(shrink_fault, gpt_front_growth_live, 180)
 	ASSERT_EQ(0, msync(mapped, 8192, MS_SYNC));
 	ASSERT_EQ(0, munmap(mapped, 8192));
 	close(fd);
-	recover_front_growth(_metadata, self, true);
+	recover_relayout(_metadata, self, true);
 }
 
 TEST_F_TIMEOUT(shrink_fault, gpt_front_live_contract, 180)
@@ -2268,7 +2403,7 @@ TEST_F_TIMEOUT(shrink_fault, gpt_front_live_contract, 180)
 	ASSERT_EQ(ESTALE, errno);
 	req = gpt_request(self);
 
-	req.new_start += 512;
+	req.new_start++;
 	ASSERT_EQ(-1, ioctl(self->mount_fd, FS_IOC_CHANGE_PARTITION, &req));
 	ASSERT_EQ(EINVAL, errno);
 	req.new_start = GPT_OFFSET + 512;

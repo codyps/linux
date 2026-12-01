@@ -1481,7 +1481,7 @@ TEST_F(fat_shrink, front_shrink_invalid_start)
 				    start, IMAGE_SIZE - start, 0));
 	ASSERT_EQ(EINVAL, errno);
 	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, IMAGE_SIZE,
-				    8ULL << 20, IMAGE_SIZE - (9ULL << 20), 0));
+				    8ULL << 20, IMAGE_SIZE - (7ULL << 20), 0));
 	ASSERT_EQ(EINVAL, errno);
 	start = IMAGE_SIZE - (1ULL << 20);
 	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, IMAGE_SIZE,
@@ -1489,6 +1489,52 @@ TEST_F(fat_shrink, front_shrink_invalid_start)
 	ASSERT_EQ(EINVAL, errno);
 	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &volume));
 	ASSERT_EQ(0, volume.start);
+}
+
+TEST_F_TIMEOUT(fat_shrink, resize_both_ends_live, 90)
+{
+	uint64_t start = 256ULL << 10, end = IMAGE_SIZE - (512ULL << 10);
+	struct fat_volume_geometry geometry;
+	struct fat_move_clusters move = { .count = 1 };
+	struct stat before, after;
+	char *map, got[512];
+	int fd;
+
+	mount_volume(_metadata, self, 0);
+	fd = openat(self->mount_fd, "file", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	memset(got, 'a', sizeof(got));
+	ASSERT_EQ(sizeof(got), write(fd, got, sizeof(got)));
+	memset(got, 'b', sizeof(got));
+	ASSERT_EQ(sizeof(got), write(fd, got, sizeof(got)));
+	move.file_cluster = 1;
+	move.dest_cluster = self->max_cluster - 1;
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(0, fstat(fd, &before));
+	map = mmap(NULL, 1024, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ASSERT_NE(MAP_FAILED, map);
+
+	ASSERT_EQ(0, change_volume(fd, 0, IMAGE_SIZE, start, end - start, 0));
+	ASSERT_EQ(0, change_volume(fd, 0, IMAGE_SIZE, start, end - start, 0));
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
+	ASSERT_EQ(start, geometry.start);
+	ASSERT_EQ(end - start, geometry.size);
+	ASSERT_EQ(0, fstatat(self->mount_fd, "file", &after, 0));
+	ASSERT_EQ(before.st_ino, after.st_ino);
+	ASSERT_EQ('a', map[0]);
+	ASSERT_EQ('b', map[512]);
+	map[512] = 'c';
+	ASSERT_EQ(0, msync(map, 1024, MS_SYNC));
+
+	ASSERT_EQ(0, change_volume(fd, start, end - start, 0, IMAGE_SIZE, 0));
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
+	ASSERT_EQ(0, geometry.start);
+	ASSERT_EQ(IMAGE_SIZE, geometry.size);
+	ASSERT_EQ('c', map[512]);
+	ASSERT_EQ(0, munmap(map, 1024));
+	ASSERT_EQ(sizeof(got), pread(fd, got, sizeof(got), 512));
+	ASSERT_EQ('c', got[0]);
+	close(fd);
 }
 
 TEST_F_TIMEOUT(fat_shrink, front_shrink_large_sectors, 60)

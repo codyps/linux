@@ -24,6 +24,7 @@ operation:
   Set ``new_start`` to ``old_start + old_size - new_size``.
 * A larger length and a fixed end grow the partition from the front.
   Set ``new_start`` to ``old_start - (new_size - old_size)``.
+* Different starts, ends and lengths resize both ends in one request.
 * A different start and the same length move the partition.
 * Identical geometry verifies or repairs the GPT copies at that geometry.
 
@@ -37,10 +38,8 @@ is used with the journal flag for recovery on an exclusive whole
 disk descriptor.
 
 The kernel verifies the live partition and on-disk entry, including
-the partition UUID. Stale geometry returns ``ESTALE``. Changes that
-move both boundaries while changing the length are
-unsupported. The partition number, type, attributes, name and UUID
-are preserved.
+the partition UUID. Stale geometry returns ``ESTALE``. The partition
+number, type, attributes, name and UUID are preserved.
 
 The disk must have a protective MBR and use the standard GPT header and
 128-entry layout, with arrays immediately after the primary header and
@@ -158,6 +157,35 @@ before retrying. Pass the same request on retry.
 If the smaller filesystem has already been published, the kernel
 reuses it and completes the GPT updates. Keep the removed prefix and
 the partition layout intact until the operation or its retry succeeds.
+
+Resizing both ends
+------------------
+
+Set ``flags`` and ``scratch_start`` to zero. The smallest extent covering
+both the old and requested ranges must be inside the usable GPT space
+and free of other partitions. The start change must be aligned to the
+FAT32 cluster size. FAT32 also needs staging space inside the requested
+volume as described in :doc:`../filesystems/vfat`.
+
+While the filesystem is frozen, the kernel first publishes the covering
+extent in both GPT copies. If the covering start is earlier than the
+original start, the kernel first writes a ``FATGPG01`` locator there that
+points to the old FAT32 boot sector. FAT32 then stages the requested
+layout and switches to it in a single cutover. Once the layout is
+durable, the kernel publishes the requested range in GPT and updates
+the live partition. When the covering start precedes the final start,
+a ``FATGPT01`` locator lets either GPT geometry open the same files
+during publication of the final bounds.
+
+An interruption can leave the original, covering or requested extent
+in GPT. The covering extent can contain either the original or
+requested filesystem geometry. Unmount, rescan and reopen the
+partition writable, then repeat the original request to finish the
+resize and reconcile the table copies. A writable mount completes any
+pending FAT32 resize record, and a retry reuses the requested layout if
+it is already active. Keep the covering range reserved until the
+request succeeds. Recovery assumes atomic logical sector writes and
+durable flushes, as for the other operations.
 
 Nonoverlapping moves
 --------------------

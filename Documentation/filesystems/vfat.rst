@@ -241,6 +241,7 @@ must be aligned to the filesystem's logical sector size.
 * A fixed start with a larger length grows the volume from the end.
 * A later start with a smaller length and a fixed end shrinks from the front.
 * An earlier start with a larger length and a fixed end grows from the front.
+* Different starts, ends and lengths resize both ends in one request.
 * A different start with the same length moves the volume to a disjoint range.
 * Identical geometry is a no-op when it matches the active volume.
 
@@ -438,6 +439,44 @@ staged metadata and completes installation. A read-only mount with a pending
 record returns ``EROFS``. Use this driver to complete recovery before opening
 the volume with other FAT implementations or repair tools. The same
 atomic-sector and successful-flush assumptions apply.
+
+Resizing both ends
+------------------
+
+Set ``flags`` to zero and specify the final start and length. The start can
+move by a multiple of the cluster size in either direction and the end
+can grow or shrink. The backing device must already contain both ranges.
+For a mounted GPT partition, use ``FS_IOC_CHANGE_PARTITION`` to change the
+partition along with the filesystem.
+
+The driver freezes the filesystem and stages a single new layout. It
+keeps file data at its existing physical location where possible and
+copies clusters from removed space or from beneath the new metadata.
+It stages updated directories, the reserved region and one FAT image.
+It enlarges the FATs if the final size needs more entries. The resulting
+volume must still meet the FAT32 cluster-count limits and the relocation
+requirements above. Staging requires a contiguous free run for the FAT
+image and reserved region, plus space for relocated data and directories.
+All staging space lies within the requested data area and avoids live
+sectors of the original filesystem. Insufficient space returns ``ENOSPC``.
+
+The driver flushes the staged layout before publishing a ``FATRSZ01`` or
+``FATRSG01`` record at sector zero of the mounted block device. These
+records use the FAT growth record fields described above. The reserved
+region precedes the FAT in scratch and replaces the single boot sector
+in the boot checksum. The new FAT mirrors and reserved region are
+durable before the final boot sector is published. If the new boot
+sector is elsewhere, the driver then replaces the record with a
+``FATFRN01`` or ``FATGPT01`` locator to it. Open files, directories
+and mappings survive the cutover.
+
+After an interruption the filesystem opens at the original or requested
+geometry. A writable mount replays a pending record before allowing file
+access. A read-only mount with a pending record returns ``EROFS``.
+Keep the backing extent intact and reopen it with this driver before
+retrying the original request. Complete recovery before using repair
+tools or other FAT implementations. The sector and flush assumptions
+for FAT-table growth also apply here.
 
 
 Regular file defragmentation

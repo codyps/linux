@@ -866,12 +866,15 @@ struct gpt_resize {
 	u64 new_start;
 	u64 old_end;
 	u64 new_end;
+	u64 cover_start;
+	u64 cover_end;
 	u64 scratch_start;
 	u64 scratch_end;
 	u64 log_lba;
 	u64 log_end;
 	efi_guid_t move_type;
 	unsigned int entry;
+	bool both_ends;
 	struct gpt_resize_copy primary, backup;
 };
 
@@ -976,13 +979,16 @@ static int gpt_resize_read(struct gpt_resize *tx, struct gpt_resize_copy *copy, 
 				return -EUCLEAN;
 			if ((start != tx->start || end != tx->old_end) &&
 			    (start != tx->new_start || end != tx->new_end) &&
+			    (!tx->both_ends || start != tx->cover_start ||
+			     end != tx->cover_end) &&
 			    (!tx->scratch_start || start != tx->scratch_start ||
 			     end != tx->scratch_end))
 				return -ESTALE;
 			copy->start = start;
 			copy->end = end;
-		} else if ((start <= tx->old_end && end >= tx->start) ||
-			   (start <= tx->new_end && end >= tx->new_start) ||
+		} else if ((tx->both_ends ? start <= tx->cover_end && end >= tx->cover_start :
+			    (start <= tx->old_end && end >= tx->start) ||
+			    (start <= tx->new_end && end >= tx->new_start)) ||
 			   (tx->scratch_start && start <= tx->scratch_end &&
 			    end >= tx->scratch_start) ||
 			   (tx->log_lba && start <= tx->log_end && end >= tx->log_lba)) {
@@ -1143,6 +1149,8 @@ static int gpt_resize_claim(struct block_device *part, const struct gpt_resize *
 	struct gendisk *disk = part->bd_disk;
 	u64 start, size;
 	u64 scratch_start = tx->scratch_start * tx->block_size;
+	u64 cover_start = tx->cover_start * tx->block_size;
+	u64 cover_size = (tx->cover_end - tx->cover_start + 1) * tx->block_size;
 	int err = -EBUSY;
 
 	mutex_lock(&disk->open_mutex);
@@ -1158,14 +1166,20 @@ static int gpt_resize_claim(struct block_device *part, const struct gpt_resize *
 	size = bdev_nr_bytes(part);
 	if ((start != req->old_start || size != req->old_size) &&
 	    (start != req->new_start || size != req->new_size) &&
+	    (!tx->both_ends || start != cover_start || size != cover_size) &&
 	    (!scratch_start || start != scratch_start || size != req->old_size)) {
 		err = -ESTALE;
 		goto out;
 	}
-	if ((req->old_start != req->new_start || req->new_size > req->old_size) &&
+	if (tx->both_ends) {
+		if (partition_overlaps(disk, cover_start >> SECTOR_SHIFT,
+				       cover_size >> SECTOR_SHIFT, bdev_partno(part)))
+			goto out;
+	} else if ((req->old_start != req->new_start || req->new_size > req->old_size) &&
 	    partition_overlaps(disk, req->new_start >> SECTOR_SHIFT, req->new_size >> SECTOR_SHIFT,
-			       bdev_partno(part)))
+			       bdev_partno(part))) {
 		goto out;
+	}
 
 	if (scratch_start &&
 	    partition_overlaps(disk, scratch_start >> SECTOR_SHIFT, req->old_size >> SECTOR_SHIFT,
@@ -1223,8 +1237,6 @@ static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_
 	    max(old_end, new_end) > bdev_nr_bytes(whole) ||
 	    tx->last <= 2 * tx->array_blocks + 2)
 		return -EINVAL;
-	if (moving && resizing && new_end != old_end)
-		return -EINVAL;
 	overlap = moving && !resizing && req->old_start < new_end &&
 		  req->new_start < old_end;
 	if (overlap != !!req->scratch_start || (journal && !overlap))
@@ -1234,6 +1246,9 @@ static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_
 	tx->new_start = div_u64(req->new_start, tx->block_size);
 	tx->old_end = div_u64(old_end, tx->block_size) - 1;
 	tx->new_end = div_u64(new_end, tx->block_size) - 1;
+	tx->both_ends = moving && resizing && new_end != old_end;
+	tx->cover_start = min(tx->start, tx->new_start);
+	tx->cover_end = max(tx->old_end, tx->new_end);
 	if (journal)
 		return gpt_move_workspace(tx, req->scratch_start);
 	if (req->scratch_start) {
@@ -1391,6 +1406,99 @@ static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb,
 	return sb->s_op->copy_partition_move(sb, tx->whole, scratch, new_start, *cookie);
 }
 
+static int gpt_set_live_geometry(struct block_device *part, u64 start, u64 size,
+				 bool *changed, bool *rebased)
+{
+	struct gendisk *disk = part->bd_disk;
+	int err = 0;
+
+	mutex_lock(&disk->open_mutex);
+	if (!disk_live(disk)) {
+		err = -ENXIO;
+	} else {
+		if (bdev_nr_bytes(part) != size) {
+			bdev_set_nr_sectors(part, size >> SECTOR_SHIFT);
+			*changed = true;
+		}
+		if (get_start_sect(part) != start >> SECTOR_SHIFT) {
+			WRITE_ONCE(part->bd_start_sect, start >> SECTOR_SHIFT);
+			*rebased = true;
+			*changed = true;
+		}
+	}
+	mutex_unlock(&disk->open_mutex);
+	return err;
+}
+
+static int gpt_resize_both_ends(struct gpt_resize *tx, struct super_block *sb,
+				const struct fs_partition_change *req, bool *changed,
+				void **cover_cookie, void **resize_cookie)
+{
+	struct gpt_resize_copy *active = tx->primary.valid ? &tx->primary : &tx->backup;
+	struct block_device *part = sb->s_bdev;
+	u64 cover_start = tx->cover_start * tx->block_size;
+	u64 cover_size = (tx->cover_end - tx->cover_start + 1) * tx->block_size;
+	enum partition_resize_phase phase;
+	bool final_published, publishing = false, rebased = false;
+	int err = 0;
+
+	if (active->start * tx->block_size != (u64)get_start_sect(part) << SECTOR_SHIFT ||
+	    (active->end - active->start + 1) * tx->block_size != bdev_nr_bytes(part))
+		return -ESTALE;
+
+	/* A narrowed copy can only be published after the FAT cutover. */
+	final_published = (tx->cover_start != tx->new_start || tx->cover_end != tx->new_end) &&
+			  (gpt_resize_matches(&tx->primary, tx->new_start, tx->new_end, false) ||
+			   gpt_resize_matches(&tx->backup, tx->new_start, tx->new_end, false));
+
+	down_read(&sb->s_umount);
+	if (sb_rdonly(sb) || bdev_read_only(part) || bdev_read_only(tx->whole))
+		err = -EROFS;
+	else
+		err = sync_filesystem(sb);
+	if (!err)
+		err = blkdev_issue_flush(part);
+	if (err || final_published)
+		goto resize;
+
+	/* Both tables must cover the FAT staging area before its cutover. */
+	if (active->start != tx->cover_start || active->end != tx->cover_end)
+		err = sb->s_op->resize_partition_both(sb, req, PARTITION_RESIZE_CHECK, NULL);
+	if (!err && active->start != tx->cover_start)
+		err = sb->s_op->stage_partition_front_grow(sb, tx->whole, cover_start,
+							   req->old_start - cover_start,
+							   cover_cookie);
+	if (!err) {
+		publishing = true;
+		err = gpt_resize_commit(tx, tx->cover_start, tx->cover_end);
+	}
+	up_read(&sb->s_umount);
+	if (!err)
+		err = gpt_set_live_geometry(part, cover_start, cover_size, changed, &rebased);
+	sb->s_op->finish_partition_move(sb, *cover_cookie, rebased, publishing && err);
+	if (err)
+		return err;
+
+	down_read(&sb->s_umount);
+	if (sb_rdonly(sb) || bdev_read_only(part) || bdev_read_only(tx->whole))
+		err = -EROFS;
+resize:
+	rebased = false;
+	publishing = false;
+	phase = final_published ? PARTITION_RESIZE_VERIFY : PARTITION_RESIZE_APPLY;
+	if (!err)
+		err = sb->s_op->resize_partition_both(sb, req, phase, resize_cookie);
+	if (!err) {
+		publishing = true;
+		err = gpt_resize_commit(tx, tx->new_start, tx->new_end);
+	}
+	up_read(&sb->s_umount);
+	if (!err)
+		err = gpt_set_live_geometry(part, req->new_start, req->new_size, changed, &rebased);
+	sb->s_op->finish_partition_move(sb, *resize_cookie, rebased, publishing && err);
+	return err;
+}
+
 static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_change *req)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
@@ -1413,11 +1521,6 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 		return -EOPNOTSUPP;
 	if (moving && !sb->s_op->finish_partition_move)
 		return -EOPNOTSUPP;
-	if (front_grow && (!sb->s_op->stage_partition_front_grow ||
-			   !sb->s_op->complete_partition_front_grow))
-		return -EOPNOTSUPP;
-	if (front && !front_grow && !sb->s_op->stage_partition_front)
-		return -EOPNOTSUPP;
 	if (moving && !front &&
 	    (!sb->s_op->validate_partition_move || !sb->s_op->stage_partition_move))
 		return -EOPNOTSUPP;
@@ -1434,6 +1537,17 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 	err = gpt_change_geometry(&tx, req);
 	if (err)
 		return err;
+	if (tx.both_ends) {
+		if (!sb->s_op->resize_partition_both ||
+		    (tx.cover_start != tx.start && !sb->s_op->stage_partition_front_grow))
+			return -EOPNOTSUPP;
+	} else if (front_grow) {
+		if (!sb->s_op->stage_partition_front_grow ||
+		    !sb->s_op->complete_partition_front_grow)
+			return -EOPNOTSUPP;
+	} else if (front && !sb->s_op->stage_partition_front) {
+		return -EOPNOTSUPP;
+	}
 	if (tx.log_lba && !sb->s_op->prepare_partition_move)
 		return -EOPNOTSUPP;
 	if (tx.scratch_start && !sb->s_op->copy_partition_move)
@@ -1453,6 +1567,10 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 	err = freeze_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);
 	if (err)
 		goto out_nofs;
+	if (tx.both_ends) {
+		err = gpt_resize_both_ends(&tx, sb, req, &changed, &cookie, &grow_cookie);
+		goto thaw;
+	}
 	down_read(&sb->s_umount);
 	if (sb_rdonly(sb) || bdev_read_only(part) || bdev_read_only(tx.whole)) {
 		err = -EROFS;
@@ -1473,23 +1591,8 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 			err = gpt_resize_commit(&tx, tx.new_start, tx.new_end);
 	}
 	up_read(&sb->s_umount);
-	if (!err) {
-		mutex_lock(&disk->open_mutex);
-		if (!disk_live(disk)) {
-			err = -ENXIO;
-		} else {
-			if (bdev_nr_bytes(part) != new_size) {
-				bdev_set_nr_sectors(part, new_size >> SECTOR_SHIFT);
-				changed = true;
-			}
-			if (get_start_sect(part) != new_start >> SECTOR_SHIFT) {
-				WRITE_ONCE(part->bd_start_sect, new_start >> SECTOR_SHIFT);
-				rebased = true;
-				changed = true;
-			}
-		}
-		mutex_unlock(&disk->open_mutex);
-	}
+	if (!err)
+		err = gpt_set_live_geometry(part, new_start, new_size, &changed, &rebased);
 	if (moving)
 		sb->s_op->finish_partition_move(sb, cookie, rebased, publishing && err);
 	if (!err && (growing || front_grow)) {
@@ -1504,6 +1607,7 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 			err = sb->s_op->grow_partition(sb, new_size, false, &cookie);
 		up_read(&sb->s_umount);
 	}
+thaw:
 	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);
 	if (!err)
 		err = thaw_err;

@@ -33,7 +33,8 @@ struct fault_disk {
 
 static bool fault_growth_record(const char *data)
 {
-	return !memcmp(data, "FATGRW01", 8) || !memcmp(data, "FATFGW01", 8);
+	return !memcmp(data, "FATGRW01", 8) || !memcmp(data, "FATFGW01", 8) ||
+	       !memcmp(data, "FATRSZ01", 8) || !memcmp(data, "FATRSG01", 8);
 }
 
 static int fault_io(int fd, void *buffer, size_t len, bool send)

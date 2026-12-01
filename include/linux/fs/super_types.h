@@ -24,6 +24,7 @@ struct file;
 struct file_system_type;
 struct fscrypt_operations;
 struct fsnotify_sb_info;
+struct fs_partition_change;
 struct fsverity_operations;
 struct kstatfs;
 struct mount;
@@ -85,6 +86,12 @@ struct partition_move_fixup {
 	__le32 value;
 };
 
+enum partition_resize_phase {
+	PARTITION_RESIZE_CHECK,
+	PARTITION_RESIZE_APPLY,
+	PARTITION_RESIZE_VERIFY,
+};
+
 struct super_operations {
 	struct inode *(*alloc_inode)(struct super_block *sb);
 	void (*destroy_inode)(struct inode *inode);
@@ -125,6 +132,9 @@ struct super_operations {
 					  u64 start, u64 grow_by, void **cookie);
 	/* Grow the filesystem once both GPT copies select the enlarged partition. */
 	int (*complete_partition_front_grow)(struct super_block *sb, u64 grow_by, void **cookie);
+	/* Activate both new ends before the covering partition can be narrowed. */
+	int (*resize_partition_both)(struct super_block *sb, const struct fs_partition_change *req,
+				     enum partition_resize_phase phase, void **cookie);
 	/* Activate the new mapping or fence the filesystem after an uncertain write. */
 	void (*finish_partition_move)(struct super_block *sb, void *cookie, bool rebased,
 				      bool failed);

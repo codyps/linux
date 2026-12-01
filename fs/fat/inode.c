@@ -1014,6 +1014,7 @@ static const struct super_operations fat_sops = {
 	.stage_partition_front = fat_stage_partition_front,
 	.stage_partition_front_grow = fat_stage_partition_front_grow,
 	.complete_partition_front_grow = fat_complete_partition_front_grow,
+	.resize_partition_both = fat_resize_partition_both,
 	.finish_partition_move = fat_finish_partition_move,
 	.show_options	= fat_show_options,
 };
@@ -1700,7 +1701,8 @@ int fat_fill_super(struct super_block *sb, struct fs_context *fc,
 		}
 	}
 
-	error = fat_recover_grow(sb, &bh, volume_bytes, locator_size, locator_id);
+	error = fat_recover_grow(sb, &bh, &volume_bytes, &locator_size, &locator_id,
+				 &sbi->partition_front);
 	if (error) {
 		brelse(bh);
 		goto out_fail;

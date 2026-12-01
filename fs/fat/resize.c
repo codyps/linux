@@ -375,6 +375,7 @@ enum fat_resize_op {
 	FAT_SHRINK_TAIL,
 	FAT_SHRINK_FRONT,
 	FAT_GROW_FRONT,
+	FAT_RESIZE_BOTH,
 	FAT_MOVE_VOLUME,
 	FAT_MOVE_FILE,
 };
@@ -404,8 +405,9 @@ static int fat_volume_change_op(struct super_block *sb, const struct fat_volume_
 	new_end = change->new_start + change->new_size;
 	if (new_end == old_end)
 		return change->old_start < change->new_start ? FAT_SHRINK_FRONT : FAT_GROW_FRONT;
-	if (change->old_size == change->new_size &&
-	    (old_end <= change->new_start || new_end <= change->old_start))
+	if (change->old_size != change->new_size)
+		return FAT_RESIZE_BOTH;
+	if (old_end <= change->new_start || new_end <= change->old_start)
 		return FAT_MOVE_VOLUME;
 	return -EINVAL;
 }
@@ -428,6 +430,9 @@ static int fat_apply_volume_change(struct super_block *sb,
 		return fat_relocate_front(sb, change->new_start >> sb->s_blocksize_bits, ctx);
 	if (op == FAT_GROW_FRONT)
 		return fat_relocate_front_grow(sb, change->new_start >> sb->s_blocksize_bits, ctx);
+	if (op == FAT_RESIZE_BOTH)
+		return fat_relocate_both(sb, change->new_start >> sb->s_blocksize_bits,
+					change->new_size >> sb->s_blocksize_bits, ctx);
 	if (op == FAT_MOVE_VOLUME)
 		return fat_relocate_volume(sb, change->new_start >> sb->s_blocksize_bits, ctx);
 	return fat_resize(sb, change->new_size >> sb->s_blocksize_bits,
