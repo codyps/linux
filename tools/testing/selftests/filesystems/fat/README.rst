@@ -11,6 +11,8 @@ modules first if they are not built in. No existing export is disconnected.
 
 ``shrink`` checks the ioctl's successful and rejected operations, concurrent
 writes, preallocation, unlinked files, and remounting a shortened image.
+The growth test expands a mounted volume within its existing FATs and
+verifies that a live file can use a newly addressable cluster.
 It also checks relocation through live descriptors, mmap, moved directories
 and directory continuation clusters, the root directory, and raw-device cache
 aliases. It covers shared and private mmap, direct and partial reads, legacy
@@ -100,3 +102,9 @@ coordinated shrink, inject errors throughout the filesystem and GPT writes,
 and rescan the remaining disk through a fresh loop device. The checks
 cover the primary and backup GPT CRCs, live partition size, file contents,
 a clean ``fsck.fat -n``, and the unchanged neighboring partition.
+
+Growth variants initialize nonzero entries beyond the old FAT32 limit.
+After each injected error or power cut, they verify that every recovered
+filesystem fits on its device, that the exposed FAT entries are initialized
+in both copies, and that the original request can finish or be repeated.
+GPT growth tests also check both partition tables and the live partition size.

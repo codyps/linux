@@ -259,7 +259,7 @@ TEST_F(fat_shrink, invalid_sizes)
 	mount_volume(_metadata, self, 0);
 	expect_error(_metadata, self, 0, EINVAL);
 	expect_error(_metadata, self, SHRINK_SIZE + 1, EINVAL);
-	expect_error(_metadata, self, IMAGE_SIZE + 512, EINVAL);
+	expect_error(_metadata, self, IMAGE_SIZE + 512, ENOSPC);
 	expect_error(_metadata, self, minimum, EINVAL);
 	expect_error(_metadata, self, UINT64_MAX - 511, EINVAL);
 }
@@ -270,6 +270,44 @@ TEST_F(fat_shrink, unchanged_size)
 
 	mount_volume(_metadata, self, 0);
 	ASSERT_EQ(0, shrink_to(self->mount_fd, size, 0));
+}
+
+TEST_F(fat_shrink, grow_volume)
+{
+	struct fat_volume_geometry geometry;
+	struct statfs before, after;
+	struct fat_move_clusters move = {
+		.dest_cluster = self->max_cluster - 1,
+		.count = 1,
+	};
+	uint64_t too_large = IMAGE_SIZE + (1ULL << 20);
+	char byte;
+	int fd;
+
+	ASSERT_EQ(0, ftruncate(self->image_fd, too_large));
+	ASSERT_EQ(0, ioctl(self->device_fd, LOOP_SET_CAPACITY, 0));
+	mount_volume(_metadata, self, 0);
+	ASSERT_EQ(0, shrink_to(self->mount_fd, SHRINK_SIZE, 0));
+	fd = openat(self->mount_fd, "preserved", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(1, write(fd, "g", 1));
+	ASSERT_EQ(0, fstatfs(self->mount_fd, &before));
+	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, SHRINK_SIZE, 0, IMAGE_SIZE,
+				    FAT_VOLUME_CHANGE_RELOCATE_TAIL));
+	ASSERT_EQ(EINVAL, errno);
+	ASSERT_EQ(-1, change_volume(self->mount_fd, 0, SHRINK_SIZE, 0, too_large, 0));
+	ASSERT_EQ(ENOSPC, errno);
+	ASSERT_EQ(0, change_volume(self->mount_fd, 0, SHRINK_SIZE, 0, IMAGE_SIZE, 0));
+	ASSERT_EQ(0, change_volume(self->mount_fd, 0, SHRINK_SIZE, 0, IMAGE_SIZE, 0));
+	ASSERT_EQ(0, fstatfs(self->mount_fd, &after));
+	ASSERT_EQ((IMAGE_SIZE - SHRINK_SIZE) / 512, after.f_bfree - before.f_bfree);
+	ASSERT_EQ(0, ioctl(self->mount_fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
+	ASSERT_EQ(0, geometry.start);
+	ASSERT_EQ(IMAGE_SIZE, geometry.size);
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_MOVE_CLUSTERS, &move));
+	ASSERT_EQ(1, pread(fd, &byte, 1, 0));
+	ASSERT_EQ('g', byte);
+	close(fd);
 }
 
 TEST_F(fat_shrink, volume_change_geometry)

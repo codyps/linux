@@ -105,6 +105,8 @@ struct super_operations {
 	int (*unfreeze_fs)(struct super_block *sb);
 	/* Certify that a frozen filesystem fits within a durable device limit. */
 	int (*shrink_partition)(struct super_block *sb, u64 size, void **cookie);
+	/* Check growth before publishing the new limit, then grow within it. */
+	int (*grow_partition)(struct super_block *sb, u64 size, bool prepare);
 	int (*validate_partition_move)(struct super_block *sb, u64 start);
 	/* Stage a durable copy and quiesce readers until finish_partition_move. */
 	int (*stage_partition_move)(struct super_block *sb, struct block_device *whole,

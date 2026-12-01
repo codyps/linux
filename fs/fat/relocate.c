@@ -574,7 +574,7 @@ static int fat_move_invalidate_hints(struct super_block *sb)
 	struct msdos_sb_info *sbi = MSDOS_SB(sb);
 	int err;
 
-	sbi->shrink_pending = true;
+	sbi->resize_pending = true;
 	err = fat_clusters_flush(sb);
 	if (!err)
 		err = sync_blockdev(sb->s_bdev);
@@ -761,7 +761,7 @@ int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
 	int err;
 
 	/* A failed shrink can leave the mounted limit different from the BPB. */
-	if (sbi->shrink_pending)
+	if (sbi->resize_pending)
 		return -EBUSY;
 	if (!fat_valid_entry(sbi, dest) || move->count > sbi->max_cluster - dest)
 		return -EINVAL;
@@ -1284,7 +1284,7 @@ static int fat_relocate_front_at(struct super_block *sb, u32 start, const u32 *h
 
 	if (sbi->volume_start)
 		return sbi->volume_start == start ? 0 : -EOPNOTSUPP;
-	if (sbi->shrink_pending)
+	if (sbi->resize_pending)
 		return -EBUSY;
 	boot = sb_bread(sb, 0);
 	if (!boot)
@@ -1490,7 +1490,7 @@ int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *
 	void *block = NULL;
 	int err;
 
-	if (sbi->shrink_pending || sbi->partition_front)
+	if (sbi->resize_pending || sbi->partition_front)
 		return -EBUSY;
 	if (start == old)
 		return 0;
@@ -1582,7 +1582,7 @@ int fat_validate_partition_move(struct super_block *sb, u64 start)
 	if (!IS_ALIGNED(start | old_start, sb->s_blocksize) ||
 	    start >> sb->s_blocksize_bits > U32_MAX)
 		return -EINVAL;
-	if (sbi->shrink_pending)
+	if (sbi->resize_pending)
 		return -EBUSY;
 	if (READ_ONCE(sbi->relocate_failed))
 		return -EIO;
@@ -1748,7 +1748,7 @@ int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only
 		return -EINVAL;
 	if (READ_ONCE(sbi->relocate_failed))
 		return -EIO;
-	if (sbi->shrink_pending)
+	if (sbi->resize_pending)
 		return -EBUSY;
 	offset = (start - mounted) >> sb->s_blocksize_bits;
 	hidden = start >> sb->s_blocksize_bits;
@@ -1867,7 +1867,7 @@ int fat_recover_move(struct super_block *sb)
 	if (!err) {
 		sbi->free_clusters = -1;
 		sbi->free_clus_valid = 0;
-		sbi->shrink_pending = false;
+		sbi->resize_pending = false;
 	}
 	fat_move_free_state(st);
 	return err;

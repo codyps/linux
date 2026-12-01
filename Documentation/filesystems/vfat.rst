@@ -238,6 +238,7 @@ and ``new_size``. Both lengths must be nonzero, and all offsets and lengths
 must be aligned to the filesystem's logical sector size.
 
 * A fixed start with a smaller length shrinks the volume from the end.
+* A fixed start with a larger length grows the volume from the end.
 * A later start with a smaller length and a fixed end shrinks from the front.
 * A different start with the same length moves the volume to a disjoint range.
 * Identical geometry is a no-op when it matches the active volume.
@@ -370,6 +371,31 @@ FAT implementation**. Foreign drivers and repair tools do not understand the
 pending record. Normal FAT crash limitations for open-but-unlinked files and
 ordinary file writes still apply. Torn sectors and dishonest flush completion
 are outside this recovery protocol's guarantees.
+
+
+Growing from the end
+--------------------
+
+Set ``flags`` to zero and keep the start fixed. The device must already
+cover the requested end, and the added range must be available to FAT32.
+Use ``FS_IOC_CHANGE_PARTITION`` for coordinated growth of the filesystem
+and its GPT partition.
+
+The larger volume must fit in the existing FATs. The driver preserves
+the FAT size, cluster size, and data offset. Insufficient space in the
+device or FATs returns ``ENOSPC``. The driver rejects live FAT chains that
+refer to clusters beyond the old end.
+
+The driver freezes writes, initializes the newly addressable entries
+in every FAT copy, and flushes those entries before publishing the
+larger boot sectors. It uses the same backup-first and FSInfo ordering
+as an end shrink. The mounted allocator keeps its original limit
+until the commit succeeds.
+
+An interrupted grow can leave either length active on the next mount.
+After an uncertain boot sector update, reopen the volume and retry the
+original request. If the grow reached the primary boot sector, the new
+clusters are already initialized and the same request succeeds.
 
 
 Regular file defragmentation

@@ -1005,6 +1005,7 @@ static const struct super_operations fat_sops = {
 	.put_super	= fat_put_super,
 	.statfs		= fat_statfs,
 	.shrink_partition = fat_partition_shrink,
+	.grow_partition = fat_partition_grow,
 	.stage_partition_done = fat_partition_stage_done,
 	.validate_partition_move = fat_validate_partition_move,
 	.stage_partition_move = fat_stage_partition_move,

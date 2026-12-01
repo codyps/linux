@@ -87,7 +87,7 @@ struct msdos_sb_info {
 	unsigned int prev_free;      /* previously allocated cluster number */
 	unsigned int free_clusters;  /* -1 if undefined */
 	unsigned int free_clus_valid; /* is free_clusters valid? */
-	bool shrink_pending;         /* suppress FSInfo hints after an I/O error */
+	bool resize_pending;         /* suppress FSInfo hints after an I/O error */
 	struct rw_semaphore relocate_lock;
 	bool relocate_failed;
 	struct fat_mount_options options;
@@ -413,6 +413,7 @@ extern long fat_generic_ioctl(struct file *filp, unsigned int cmd,
 int fat_change_volume(struct file *file, const struct fat_volume_change *change);
 int fat_get_volume_geometry(struct super_block *sb, struct fat_volume_geometry *geometry);
 int fat_partition_shrink(struct super_block *sb, u64 size, void **cookie);
+int fat_partition_grow(struct super_block *sb, u64 size, bool prepare);
 void fat_partition_stage_done(struct super_block *sb, void *cookie);
 int fat_validate_partition_move(struct super_block *sb, u64 start);
 int fat_stage_partition_move(struct super_block *sb, struct block_device *whole,

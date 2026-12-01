@@ -9,7 +9,7 @@ Request format
 ``FS_IOC_CHANGE_PARTITION`` takes a pointer to ``struct
 fs_partition_change`` on a descriptor for the mounted filesystem.
 It requires ``CAP_SYS_ADMIN`` and a writable mount. FAT32 VFAT
-supports shrinking and moving a mounted GPT partition.
+supports growing, shrinking and moving a mounted GPT partition.
 
 Supply the original start and length in ``old_start`` and
 ``old_size``. Specify the desired start and length in ``new_start``
@@ -19,12 +19,13 @@ size, and both lengths must be nonzero. The geometry selects the
 operation:
 
 * A fixed start and a smaller length shrink the partition from the end.
+* A fixed start and a larger length grow the partition from the end.
 * A smaller length and a fixed end shrink the partition from the front.
   Set ``new_start`` to ``old_start + old_size - new_size``.
 * A different start and the same length move the partition.
 * Identical geometry verifies or repairs the GPT copies at that geometry.
 
-Set ``scratch_start`` to zero for shrinks, nonoverlapping moves and
+Set ``scratch_start`` to zero for grows, shrinks, nonoverlapping moves and
 identical geometry. An overlapping move requires a workspace at
 ``scratch_start``. A zero ``flags`` value selects normal mounted
 operation, including overlapping moves that use a partition-sized
@@ -34,8 +35,8 @@ is used with the journal flag for recovery on an exclusive whole
 disk descriptor.
 
 The kernel verifies the live partition and on-disk entry, including
-the partition UUID. Stale geometry returns ``ESTALE``. Growth and
-changes that move both boundaries while changing the length are
+the partition UUID. Stale geometry returns ``ESTALE``. Changes that
+move both boundaries while changing the length are
 unsupported. The partition number, type, attributes, name and UUID
 are preserved.
 
@@ -83,6 +84,26 @@ writes and successful flushes that make the preceding writes durable.
 The fault selftests use GPT images with a neighboring partition and
 check the table copies, the recovered filesystem, the live partition
 size, and the neighbor's preserved data.
+
+Growing from the end
+--------------------
+
+Keep the partition start fixed and set ``scratch_start`` and ``flags``
+to zero. The requested end must lie in usable GPT space clear of
+other partitions. The filesystem must fit in its existing FAT
+tables at the requested size.
+
+While the filesystem is frozen, the kernel checks whether FAT32 can
+grow, then updates and flushes the backup and primary GPT copies.
+Once both copies are durable, the kernel increases the live partition
+length and grows the filesystem into the new space.
+
+If GPT publication fails, the filesystem retains its original size.
+If FAT32 growth fails after publication, the larger partition stays
+in place and can hold either filesystem size. Retry with the original
+request to reconcile both GPT copies and finish growing FAT32. Reopen
+the volume first if the filesystem boot sector update was uncertain.
+The same sector-atomic write and flush assumptions apply to growth.
 
 Shrinking from the front
 ------------------------

@@ -90,8 +90,8 @@ int fat_clusters_flush(struct super_block *sb)
 		       le32_to_cpu(fsinfo->signature2),
 		       sbi->fsinfo_sector);
 	} else {
-		/* A failed shrink may have left a different size on disk. */
-		if (sbi->shrink_pending) {
+		/* A failed resize may have left a different size on disk. */
+		if (sbi->resize_pending) {
 			fsinfo->free_clusters = cpu_to_le32(U32_MAX);
 			fsinfo->next_cluster = cpu_to_le32(FAT_START_ENT);
 		} else {
