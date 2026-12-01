@@ -1205,7 +1205,7 @@ static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_
 	struct gendisk *disk = whole->bd_disk;
 	u64 old_end, new_end, scratch_end;
 	bool moving = req->old_start != req->new_start;
-	bool shrinking = req->old_size > req->new_size;
+	bool resizing = req->old_size != req->new_size;
 	bool journal = req->flags & FS_PARTITION_CHANGE_JOURNAL;
 	bool overlap;
 
@@ -1223,9 +1223,9 @@ static int gpt_change_geometry(struct gpt_resize *tx, const struct fs_partition_
 	    max(old_end, new_end) > bdev_nr_bytes(whole) ||
 	    tx->last <= 2 * tx->array_blocks + 2)
 		return -EINVAL;
-	if (moving && (req->new_size > req->old_size || (shrinking && new_end != old_end)))
+	if (moving && resizing && new_end != old_end)
 		return -EINVAL;
-	overlap = moving && !shrinking && req->old_start < new_end &&
+	overlap = moving && !resizing && req->old_start < new_end &&
 		  req->new_start < old_end;
 	if (overlap != !!req->scratch_start || (journal && !overlap))
 		return -EINVAL;
@@ -1326,6 +1326,17 @@ static int gpt_stage_start_change(struct gpt_resize *tx, struct super_block *sb,
 	if (active->start != mounted)
 		return -ESTALE;
 
+	if (front && tx->new_start < tx->start) {
+		u64 grow_by = (tx->start - tx->new_start) * tx->block_size;
+
+		if (mounted == tx->new_start)
+			return 0;
+		err = sb->s_op->stage_partition_front_grow(sb, tx->whole, new_start,
+							  grow_by, cookie);
+		*publishing = !err;
+		return err;
+	}
+
 	if (front) {
 		bool reuse_only;
 
@@ -1388,10 +1399,12 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 	struct gpt_resize tx = {};
 	u64 new_start = req->new_start, new_size = req->new_size;
 	void *cookie = NULL;
+	void *grow_cookie = NULL;
 	unsigned int nofs;
 	int err, thaw_err;
 	bool moving = req->old_start != new_start;
 	bool front = moving && req->old_size != new_size;
+	bool front_grow = front && req->old_size < new_size;
 	bool growing = !moving && req->old_size < new_size;
 	bool changed = false, rebased = false, publishing = false;
 
@@ -1400,7 +1413,10 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 		return -EOPNOTSUPP;
 	if (moving && !sb->s_op->finish_partition_move)
 		return -EOPNOTSUPP;
-	if (front && !sb->s_op->stage_partition_front)
+	if (front_grow && (!sb->s_op->stage_partition_front_grow ||
+			   !sb->s_op->complete_partition_front_grow))
+		return -EOPNOTSUPP;
+	if (front && !front_grow && !sb->s_op->stage_partition_front)
 		return -EOPNOTSUPP;
 	if (moving && !front &&
 	    (!sb->s_op->validate_partition_move || !sb->s_op->stage_partition_move))
@@ -1476,11 +1492,14 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 	}
 	if (moving)
 		sb->s_op->finish_partition_move(sb, cookie, rebased, publishing && err);
-	if (!err && growing) {
-		/* Both GPT copies and the live partition now cover the new tail. */
+	if (!err && (growing || front_grow)) {
+		/* The live device and both GPT copies now cover the added space. */
 		down_read(&sb->s_umount);
 		if (sb_rdonly(sb) || bdev_read_only(part) || bdev_read_only(tx.whole))
 			err = -EROFS;
+		else if (front_grow)
+			err = sb->s_op->complete_partition_front_grow(sb, new_size - req->old_size,
+								     &grow_cookie);
 		else
 			err = sb->s_op->grow_partition(sb, new_size, false, &cookie);
 		up_read(&sb->s_umount);
@@ -1488,8 +1507,11 @@ static int bdev_gpt_change_mounted(struct file *file, const struct fs_partition_
 	thaw_err = thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, &tx);
 	if (!err)
 		err = thaw_err;
-	if (sb->s_op->stage_partition_done)
+	if (sb->s_op->stage_partition_done) {
 		sb->s_op->stage_partition_done(sb, cookie);
+		if (grow_cookie)
+			sb->s_op->stage_partition_done(sb, grow_cookie);
+	}
 out_nofs:
 	memalloc_nofs_restore(nofs);
 out_claim:

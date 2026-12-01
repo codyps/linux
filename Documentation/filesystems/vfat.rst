@@ -240,6 +240,7 @@ must be aligned to the filesystem's logical sector size.
 * A fixed start with a smaller length shrinks the volume from the end.
 * A fixed start with a larger length grows the volume from the end.
 * A later start with a smaller length and a fixed end shrinks from the front.
+* An earlier start with a larger length and a fixed end grows from the front.
 * A different start with the same length moves the volume to a disjoint range.
 * Identical geometry is a no-op when it matches the active volume.
 
@@ -527,6 +528,32 @@ drivers and FAT repair tools at the rebased device. A further front shrink
 requires rebasing first. Repeating a completed request for the same offset
 on the original device succeeds.
 
+
+Growing from the front
+----------------------
+
+Set ``flags`` to zero. Choose an earlier start within the mounted block
+device and increase the length by exactly the number of bytes added to
+the front. The difference between the starts must be cluster aligned.
+The added prefix must be available to the filesystem. Use
+``FS_IOC_CHANGE_PARTITION`` if the prefix lies outside its GPT partition.
+
+The driver stages the grown layout using the same allocation and
+relocation checks as FAT-table growth. Front growth needs a contiguous
+free run for one FAT image and a copy of the reserved area, plus free
+clusters for data and directory copies. The FAT tables are enlarged when
+needed. The driver preserves file contents and keeps existing data at
+its physical location wherever the new layout permits.
+
+The ``FATFGW01`` recovery record uses the same field layout as
+``FATGRW01``. Its boot checksum covers the entire staged reserved area,
+which precedes the FAT image in the free run. When the new start is
+nonzero, the driver flushes the recovery record there before changing
+the locator at sector zero to select it. When the new start is zero,
+the record replaces the locator directly. The driver can then overwrite
+the old metadata. If interrupted after this cutover, reopen the device
+writable to verify and install the staged layout before using it with
+other FAT drivers or repair tools.
 
 Moving a volume without resizing
 --------------------------------

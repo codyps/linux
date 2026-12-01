@@ -31,6 +31,11 @@ struct fault_disk {
 	bool host_cache;
 };
 
+static bool fault_growth_record(const char *data)
+{
+	return !memcmp(data, "FATGRW01", 8) || !memcmp(data, "FATFGW01", 8);
+}
+
 static int fault_io(int fd, void *buffer, size_t len, bool send)
 {
 	char *p = buffer;
@@ -65,7 +70,7 @@ static int fault_persist(struct fault_disk *disk, int image, const char *cache,
 	    (!disk->host_cache && fsync(image)))
 		return -1;
 	dirty[sector] = 0;
-	if (atomic_load(&disk->armed) && !memcmp(cache + sector * 512, "FATGRW01", 8))
+	if (atomic_load(&disk->armed) && fault_growth_record(cache + sector * 512))
 		atomic_store(&disk->grow_publish_persist, atomic_load(&disk->persists) + 1);
 	fault_checkpoint(disk);
 	return 0;
@@ -135,7 +140,7 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 				_exit(1);
 			index = atomic_load(&disk->armed) ?
 				atomic_fetch_add(&disk->writes, 1) + 1 : 0;
-			if (index && len >= 8 && !memcmp(payload, "FATGRW01", 8))
+			if (index && len >= 8 && fault_growth_record(payload))
 				atomic_store(&disk->grow_publish_write, index);
 			fail = index && disk->fail_write && index >= disk->fail_write &&
 				(disk->persistent || !atomic_load(&disk->hit));

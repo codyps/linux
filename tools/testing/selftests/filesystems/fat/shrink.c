@@ -1424,6 +1424,53 @@ TEST_F_TIMEOUT(fat_shrink, front_shrink_live_and_rebase, 60)
 	close(fd);
 }
 
+TEST_F_TIMEOUT(fat_shrink, front_growth_live, 90)
+{
+	uint64_t old_start = 8ULL << 20, new_start = old_start - (256ULL << 10);
+	struct fat_volume_geometry geometry;
+	struct stat before, after;
+	char *map, byte;
+	int fd;
+
+	mount_volume(_metadata, self, 0);
+	fd = openat(self->mount_fd, "file", O_CREAT | O_RDWR, 0600);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(0, ftruncate(fd, 4096));
+	map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ASSERT_NE(MAP_FAILED, map);
+	map[0] = 'g';
+	ASSERT_EQ(0, msync(map, 4096, MS_SYNC));
+	ASSERT_EQ(0, fstat(fd, &before));
+
+	ASSERT_EQ(0, change_volume(self->mount_fd, 0, IMAGE_SIZE,
+				   old_start, IMAGE_SIZE - old_start, 0));
+	ASSERT_EQ(-1, change_volume(self->mount_fd, old_start, IMAGE_SIZE - old_start,
+				    new_start, IMAGE_SIZE - new_start + 512, 0));
+	ASSERT_EQ(EINVAL, errno);
+	ASSERT_EQ(0, change_volume(self->mount_fd, old_start, IMAGE_SIZE - old_start,
+				   new_start, IMAGE_SIZE - new_start, 0));
+	ASSERT_EQ(0, change_volume(self->mount_fd, old_start, IMAGE_SIZE - old_start,
+				   new_start, IMAGE_SIZE - new_start, 0));
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
+	ASSERT_EQ(new_start, geometry.start);
+	ASSERT_EQ(IMAGE_SIZE, geometry.start + geometry.size);
+	ASSERT_EQ(0, fstatat(self->mount_fd, "file", &after, 0));
+	ASSERT_EQ(before.st_ino, after.st_ino);
+	ASSERT_EQ('g', map[0]);
+
+	ASSERT_EQ(0, change_volume(self->mount_fd, new_start, IMAGE_SIZE - new_start,
+				   0, IMAGE_SIZE, 0));
+	ASSERT_EQ(0, ioctl(fd, FAT_IOCTL_GET_VOLUME_GEOMETRY, &geometry));
+	ASSERT_EQ(0, geometry.start);
+	ASSERT_EQ(IMAGE_SIZE, geometry.size);
+	map[0] = 'h';
+	ASSERT_EQ(0, msync(map, 4096, MS_SYNC));
+	ASSERT_EQ(0, munmap(map, 4096));
+	ASSERT_EQ(1, pread(fd, &byte, 1, 0));
+	ASSERT_EQ('h', byte);
+	close(fd);
+}
+
 TEST_F(fat_shrink, front_shrink_invalid_start)
 {
 	uint64_t start = 512;

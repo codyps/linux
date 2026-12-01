@@ -62,6 +62,12 @@ struct fat_mount_options {
 #define FAT_HASH_BITS	8
 #define FAT_HASH_SIZE	(1UL << FAT_HASH_BITS)
 
+enum fat_partition_locator {
+	FAT_LOCATOR_VOLUME,
+	FAT_LOCATOR_SHRINK,
+	FAT_LOCATOR_GROW,
+};
+
 /*
  * MS-DOS file system in-core superblock data
  */
@@ -71,7 +77,7 @@ struct msdos_sb_info {
 	unsigned int cluster_size;    /* cluster size */
 	unsigned char fats, fat_bits; /* number of FATs, FAT bits (12,16 or 32) */
 	u32 volume_start;             /* boot sector, relative to the device */
-	bool partition_front;         /* locator bridges an unfinished GPT shrink */
+	enum fat_partition_locator partition_front;
 	bool volume_at_origin;        /* sector zero was published by a move */
 	u32 fat_start;
 	unsigned long fat_length;     /* FAT start & length (sec.) */
@@ -424,10 +430,14 @@ int fat_prepare_partition_move(struct super_block *sb, u64 start,
 			       struct partition_move_fixup *fixups, void **cookie);
 int fat_stage_partition_front(struct super_block *sb, u64 start, bool reuse_only,
 			      void **cookie);
+int fat_stage_partition_front_grow(struct super_block *sb, struct block_device *whole,
+				   u64 start, u64 grow_by, void **cookie);
+int fat_complete_partition_front_grow(struct super_block *sb, u64 grow_by, void **cookie);
 void fat_finish_partition_move(struct super_block *sb, void *cookie, bool rebased, bool failed);
 bool fat_has_origin_marker(const struct fat_boot_fsinfo *info);
 int fat_front_read_locator(struct super_block *sb, const void *data, u64 *start,
-			   u32 *sector_size, u32 *vol_id, bool *partition_front);
+			   u32 *sector_size, u32 *vol_id,
+			   enum fat_partition_locator *partition_front);
 int fat_recover_grow(struct super_block *sb, struct buffer_head **bh, u64 volume_bytes,
 		     u32 locator_size, u32 locator_id);
 
@@ -442,6 +452,7 @@ struct fat_move_ctx {
 	unsigned int nr_inodes;
 	unsigned int nr_regular;
 	unsigned int nr_locked;
+	u32 partition_grow_offset;
 	void *state;
 };
 
@@ -449,6 +460,7 @@ int fat_relocate_tail(struct super_block *sb, u32 limit, struct fat_move_ctx *ct
 int fat_relocate_file(struct inode *inode, const struct fat_move_clusters *move,
 		      struct fat_move_ctx *ctx);
 int fat_relocate_front(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);
+int fat_relocate_front_grow(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);
 int fat_relayout_grow(struct super_block *sb, u32 sectors, struct buffer_head *old_boot,
 		      struct fat_move_ctx *ctx, bool prepare);
 int fat_relocate_volume(struct super_block *sb, u32 start, struct fat_move_ctx *ctx);

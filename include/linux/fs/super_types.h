@@ -120,6 +120,11 @@ struct super_operations {
 	/* The old start must still resolve to the staged filesystem on success. */
 	int (*stage_partition_front)(struct super_block *sb, u64 start, bool reuse_only,
 				     void **cookie);
+	/* Keep the old filesystem accessible through the enlarged partition. */
+	int (*stage_partition_front_grow)(struct super_block *sb, struct block_device *whole,
+					  u64 start, u64 grow_by, void **cookie);
+	/* Grow the filesystem once both GPT copies select the enlarged partition. */
+	int (*complete_partition_front_grow)(struct super_block *sb, u64 grow_by, void **cookie);
 	/* Activate the new mapping or fence the filesystem after an uncertain write. */
 	void (*finish_partition_move)(struct super_block *sb, void *cookie, bool rebased,
 				      bool failed);

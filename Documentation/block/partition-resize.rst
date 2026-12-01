@@ -22,6 +22,8 @@ operation:
 * A fixed start and a larger length grow the partition from the end.
 * A smaller length and a fixed end shrink the partition from the front.
   Set ``new_start`` to ``old_start + old_size - new_size``.
+* A larger length and a fixed end grow the partition from the front.
+  Set ``new_start`` to ``old_start - (new_size - old_size)``.
 * A different start and the same length move the partition.
 * Identical geometry verifies or repairs the GPT copies at that geometry.
 
@@ -107,6 +109,29 @@ the volume first if the filesystem boot sector update was uncertain.
 If a FAT-table growth record was published, reopening the enlarged
 partition writable completes FAT32 recovery before the retry.
 The same sector-atomic write and flush assumptions apply to growth.
+
+Growing from the front
+----------------------
+
+Set ``flags`` and ``scratch_start`` to zero. The added prefix must be free
+of other partitions and inside the usable GPT range. The added length
+must be aligned to the FAT32 cluster size.
+
+The kernel writes a ``FATGPG01`` locator at the earlier start and flushes
+it before publishing the larger partition in GPT. The locator has the
+same fields as ``FATGPT01`` and points forward to the old FAT32 boot sector
+through the enlarged partition. While the GPT copies may select either
+start, both still open the same filesystem.
+
+After both GPT copies are durable, the kernel rebases the live
+partition and grows FAT32 into the prefix. Front growth keeps the
+filesystem end fixed as well as the partition end. It uses the
+staging space and recovery protocol described in :doc:`../filesystems/vfat`.
+
+An error can leave the larger partition active with its locator still
+pointing to the original filesystem. Reopen the partition and repeat the
+original request. The kernel preserves changes made through the locator
+and finishes any published FAT32 growth record on a writable mount.
 
 Shrinking from the front
 ------------------------

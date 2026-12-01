@@ -117,3 +117,10 @@ initial installation and the first recovery attempt on the same device.
 The tests verify recovered file contents, geometry and free-space counts,
 and use read-only fsck after retry. GPT variants also verify that both
 partition tables were expanded before a FAT growth record can be active.
+
+Front-growth variants keep the right boundary fixed. They exercise a
+nonzero FAT32 start within a device and a GPT partition that expands
+backward into a free prefix. Fault tests cover the locator, GPT copies,
+the FAT32 recovery record and final boot publication. A recovered
+volume is written before repeating the request to check that the
+retry preserves those writes.

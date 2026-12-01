@@ -1012,6 +1012,8 @@ static const struct super_operations fat_sops = {
 	.copy_partition_move = fat_copy_partition_move,
 	.prepare_partition_move = fat_prepare_partition_move,
 	.stage_partition_front = fat_stage_partition_front,
+	.stage_partition_front_grow = fat_stage_partition_front_grow,
+	.complete_partition_front_grow = fat_complete_partition_front_grow,
 	.finish_partition_move = fat_finish_partition_move,
 	.show_options	= fat_show_options,
 };
