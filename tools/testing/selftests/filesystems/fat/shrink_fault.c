@@ -59,6 +59,7 @@ FIXTURE(shrink_fault) {
 	bool grow_tables;
 	bool front_grow;
 	bool both_ends;
+	bool fragmented;
 	bool mounted;
 	bool owned;
 	struct fault_disk *disk;
@@ -66,6 +67,7 @@ FIXTURE(shrink_fault) {
 };
 
 FIXTURE_VARIANT(shrink_fault) {
+	unsigned int sectors_per_cluster;
 	bool write_through;
 	bool reverse;
 	bool relocate;
@@ -86,6 +88,7 @@ FIXTURE_VARIANT(shrink_fault) {
 	bool grow_tables;
 	bool front_grow;
 	bool both_ends;
+	bool fragmented;
 	bool head_grow;
 	bool tail_grow;
 };
@@ -155,6 +158,24 @@ FIXTURE_VARIANT_ADD(shrink_fault, gpt_head_out_through) {
 
 FIXTURE_VARIANT_ADD(shrink_fault, gpt_tail_out_cache) {
 	.gpt = true, .both_ends = true, .tail_grow = true, .directory = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, both_fragmented_cache) {
+	.both_ends = true, .fragmented = true, .directory = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_both_fragmented_cache) {
+	.gpt = true, .both_ends = true, .fragmented = true, .directory = true,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_tail_fragmented_reverse) {
+	.gpt = true, .both_ends = true, .fragmented = true, .tail_grow = true, .reverse = true,
+	.sectors_per_cluster = 2,
+};
+
+FIXTURE_VARIANT_ADD(shrink_fault, gpt_head_fragmented_through) {
+	.gpt = true, .both_ends = true, .fragmented = true, .head_grow = true,
+	.write_through = true,
 };
 
 FIXTURE_VARIANT_ADD(shrink_fault, volume_cache) { .volume = true, .directory = true };
@@ -703,6 +724,38 @@ static void check_growth_fats(struct __test_metadata *_metadata,
 	}
 }
 
+static void fragment_staging_space(struct __test_metadata *_metadata,
+				   struct _test_data_shrink_fault *self, uint64_t start)
+{
+	struct fat_boot_sector *boot = &self->boot;
+	uint32_t length = le32toh(boot->fat32.length);
+	uint32_t reserved = le16toh(boot->reserved);
+	uint32_t data_start = reserved + boot->fats * length;
+	uint32_t spc = boot->sec_per_clus;
+	uint32_t max_cluster = (le32toh(boot->total_sect) - data_start) / spc + FAT_START_ENT;
+	uint32_t first = FAT_START_ENT + FRONT_GROW_BYTES / (spc * 512) + 128;
+	uint32_t unknown = htole32(UINT32_MAX);
+	uint32_t *fat = malloc(length * 512);
+
+	ASSERT_NE(NULL, fat);
+	/* Leave the replacement metadata range clear and break up its data area. */
+	for (unsigned int copy = 0; copy < boot->fats; copy++) {
+		off_t offset = start + (reserved + copy * length) * 512;
+
+		ASSERT_EQ(length * 512, pread(self->image_fd, fat, length * 512, offset));
+		for (uint32_t c = first; c < max_cluster; c += 128) {
+			ASSERT_EQ(0, fat[c]);
+			fat[c] = htole32(BAD_FAT32);
+		}
+		ASSERT_EQ(length * 512, pwrite(self->image_fd, fat, length * 512, offset));
+	}
+	free(fat);
+	ASSERT_EQ(sizeof(unknown), pwrite(self->image_fd, &unknown, sizeof(unknown),
+					  start + le16toh(boot->fat32.info_sector) * 512 +
+					  offsetof(struct fat_boot_fsinfo, free_clusters)));
+	ASSERT_EQ(0, fsync(self->image_fd));
+}
+
 static void start_disk(struct __test_metadata *_metadata,
 		       struct _test_data_shrink_fault *self,
 		       const struct _fixture_variant_shrink_fault *variant)
@@ -711,6 +764,7 @@ static void start_disk(struct __test_metadata *_metadata,
 	int sock[2], ready[2], fd;
 	uint64_t bytes;
 	uint64_t capacity = IMAGE_SIZE + (variant->volume ? VOLUME_OFFSET : 0);
+	unsigned int spc = variant->sectors_per_cluster ?: 1;
 	char part[32];
 	const char *device = self->nbd;
 	bool staged = variant->front || variant->volume || variant->gpt_move ||
@@ -725,6 +779,7 @@ static void start_disk(struct __test_metadata *_metadata,
 	self->grow_tables = variant->grow_tables;
 	self->front_grow = variant->front_grow;
 	self->both_ends = variant->both_ends;
+	self->fragmented = variant->fragmented;
 	if (variant->gpt) {
 		capacity = GPT_DISK_SIZE;
 		self->gpt_size = IMAGE_SIZE;
@@ -756,15 +811,16 @@ static void start_disk(struct __test_metadata *_metadata,
 			capacity = self->gpt_neighbor + (1UL << 20);
 		}
 		if (variant->both_ends) {
-			uint64_t new_end;
+			uint64_t new_end, rear = spc > 1 ? BOTH_REAR_BYTES * 3 / 4 :
+				BOTH_REAR_BYTES;
 
 			self->gpt_start += FRONT_GROW_BYTES;
 			self->gpt_target = variant->head_grow ?
 				self->gpt_start - FRONT_GROW_BYTES :
 				self->gpt_start + FRONT_GROW_BYTES;
 			self->gpt_neighbor = self->gpt_start + self->gpt_size;
-			new_end = variant->tail_grow ? self->gpt_neighbor + BOTH_REAR_BYTES :
-				self->gpt_neighbor - BOTH_REAR_BYTES;
+			new_end = variant->tail_grow ? self->gpt_neighbor + rear :
+				self->gpt_neighbor - rear;
 			self->gpt_new_size = new_end - self->gpt_target;
 			if (variant->tail_grow)
 				self->gpt_neighbor = new_end;
@@ -772,7 +828,7 @@ static void start_disk(struct __test_metadata *_metadata,
 		self->gpt_capacity = capacity;
 		ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
 		snprintf(cmd, sizeof(cmd),
-			 "mkfs.fat -F 32 -s 1 --offset=%llu %s %llu >/dev/null 2>&1",
+			 "mkfs.fat -F 32 -s %u --offset=%llu %s %llu >/dev/null 2>&1", spc,
 			 (unsigned long long)self->gpt_start / 512, self->image,
 			 (unsigned long long)self->gpt_size / 1024);
 		ASSERT_EQ(0, system(cmd));
@@ -803,7 +859,8 @@ static void start_disk(struct __test_metadata *_metadata,
 		}
 	} else {
 		ASSERT_EQ(0, ftruncate(self->image_fd, IMAGE_SIZE));
-		snprintf(cmd, sizeof(cmd), "mkfs.fat -F 32 -s 1 %s >/dev/null 2>&1", self->image);
+		snprintf(cmd, sizeof(cmd), "mkfs.fat -F 32 -s %u %s >/dev/null 2>&1",
+			 spc, self->image);
 		ASSERT_EQ(0, system(cmd));
 		ASSERT_EQ(sizeof(self->boot), pread(self->image_fd, &self->boot,
 						    sizeof(self->boot), 0));
@@ -823,6 +880,8 @@ static void start_disk(struct __test_metadata *_metadata,
 		}
 		ASSERT_EQ(0, ftruncate(self->image_fd, capacity));
 	}
+	if (variant->fragmented)
+		fragment_staging_space(_metadata, self, variant->gpt ? self->gpt_start : 0);
 	memset(self->disk, 0, sizeof(*self->disk));
 	self->disk->write_through = variant->write_through;
 	self->disk->reverse = variant->reverse;
@@ -903,7 +962,8 @@ static void start_disk(struct __test_metadata *_metadata,
 		uint32_t data_start = le16toh(self->boot.reserved) +
 			self->boot.fats * le32toh(self->boot.fat32.length);
 		struct fat_move_clusters tail = {
-			.dest_cluster = le32toh(self->boot.total_sect) - data_start + 1,
+			.dest_cluster = (le32toh(self->boot.total_sect) - data_start) / spc +
+				FAT_START_ENT - 1,
 			.count = 1,
 		};
 
@@ -1304,7 +1364,7 @@ static void recover_relayout(struct __test_metadata *_metadata,
 	uint64_t primary_start = 0, backup_start = 0, selected = 0, length;
 	uint64_t expected_start, initial_start, initial_size, final_start, final_size, end;
 	uint64_t primary = 0, backup = 0;
-	bool bridge, located, pending;
+	bool bridge, located, pending, mapped;
 	int fd;
 
 	stop_disk(self);
@@ -1337,7 +1397,10 @@ static void recover_relayout(struct __test_metadata *_metadata,
 	ASSERT_EQ(sizeof(block), pread(self->image_fd, block, sizeof(block), selected));
 	bridge = gpt && !memcmp(block, "FATGPG01", 8);
 	located = !memcmp(block, gpt ? "FATGPT01" : "FATFRN01", 8);
-	pending = !memcmp(block, "FATRSZ01", 8) || !memcmp(block, "FATRSG01", 8);
+	mapped = !memcmp(block, "FATRSZ02", 8) || !memcmp(block, "FATRSG02", 8);
+	pending = mapped || !memcmp(block, "FATRSZ01", 8) || !memcmp(block, "FATRSG01", 8);
+	if (pending)
+		ASSERT_EQ(self->fragmented, mapped);
 	expected_start = 0;
 	if (bridge || located) {
 		expected_start = (uint64_t)get32(block + 8) * 512;
@@ -1620,6 +1683,7 @@ static void run_faults(struct __test_metadata *_metadata,
 		       enum fault_mode mode)
 {
 	unsigned int limit, writes, flushes, persists, metadata, tail, publish = 0;
+	unsigned int first_map = 0, last_map = 0;
 	int fd;
 	bool flush = mode == FLUSH_ERROR || mode == FLUSH_ERROR_AFTER ||
 		mode == PERSISTENT_FLUSH_ERROR || mode == FLUSH_ERROR_CRASH;
@@ -1642,6 +1706,15 @@ static void run_faults(struct __test_metadata *_metadata,
 		publish = mode == POWER_CUT ? atomic_load(&self->disk->grow_publish_persist) :
 			  atomic_load(&self->disk->grow_publish_write);
 		ASSERT_GT(publish, 0);
+	}
+	if (variant->fragmented) {
+		first_map = mode == POWER_CUT ? atomic_load(&self->disk->first_map_persist) :
+			    atomic_load(&self->disk->first_map_write);
+		last_map = mode == POWER_CUT ? atomic_load(&self->disk->last_map_persist) :
+			   atomic_load(&self->disk->last_map_write);
+		ASSERT_GT(first_map, 0);
+		ASSERT_GT(last_map, first_map);
+		ASSERT_GT(publish, last_map);
 	}
 	TH_LOG("commit trace: %u writes, %u flushes, %u persistence boundaries",
 	       writes, flushes, persists);
@@ -1680,6 +1753,7 @@ static void run_faults(struct __test_metadata *_metadata,
 		if (staged && !variant->gpt_journal && !flush && step > 16 &&
 		    step + tail < limit &&
 		    (!publish || step + 3 < publish || step > publish + 3) &&
+		    (step < first_map || step > last_map) &&
 		    step + metadata != limit && step + metadata + 1 != limit &&
 		    !(variant->gpt_overlap && step + 10 >= limit / 2 && step <= limit / 2 + 10) &&
 		    !(variant->gpt_move && (step == metadata + 1 || step + 4 == limit)) &&
@@ -2019,6 +2093,8 @@ static void check_relayout_replay_retry(struct __test_metadata *_metadata,
 		target = variant->gpt ? self->gpt_target : self->change.new_start;
 		size = variant->gpt ? self->gpt_new_size : self->change.new_size;
 		record = variant->gpt ? "FATRSG01" : "FATRSZ01";
+		if (variant->fragmented)
+			record = variant->gpt ? "FATRSG02" : "FATRSZ02";
 	}
 	if (variant->gpt) {
 		snprintf(part, sizeof(part), "/dev/loop%dp1", self->loop);
@@ -2074,6 +2150,65 @@ TEST_F_TIMEOUT(shrink_fault, both_ends_replay_retry, 180)
 	    variant->reverse || variant->write_through)
 		SKIP(return, "requires shrinking both ends with volatile cache");
 	check_relayout_replay_retry(_metadata, self, variant);
+}
+
+TEST_F_TIMEOUT(shrink_fault, fragmented_map_checksum, 180)
+{
+	unsigned char record[512], unchanged[512], map[512], fat[512];
+	uint64_t fat_start;
+	uint32_t sector, blocks, slots = (sizeof(map) - 8) / sizeof(uint32_t);
+	char device[32];
+
+	if (!variant->fragmented || variant->gpt)
+		SKIP(return, "requires standalone fragmented staging");
+	start_disk(_metadata, self, variant);
+	fat_start = self->change.new_start + le16toh(self->boot.reserved) * 512;
+	ASSERT_EQ(sizeof(fat), pread(self->image_fd, fat, sizeof(fat), fat_start));
+	self->disk->fail_write = 1;
+	self->disk->fail_write_sector = fat_start / 512;
+	atomic_store(&self->disk->armed, 1);
+	ASSERT_EQ(-1, run_operation(self, -1));
+	ASSERT_EQ(EIO, errno);
+	ASSERT_EQ(1, atomic_load(&self->disk->hit));
+	stop_disk(self);
+
+	ASSERT_EQ(sizeof(record), pread(self->image_fd, record, sizeof(record), 0));
+	ASSERT_EQ(0, memcmp(record, "FATRSZ02", 8));
+	sector = get32(record + 20);
+	blocks = le16toh(self->boot.reserved) + le32toh(self->boot.fat32.length);
+	ASSERT_EQ(1, self->boot.sec_per_clus);
+	ASSERT_NE(0, blocks % slots);
+	for (uint32_t n = 0; n < blocks; n += slots) {
+		ASSERT_GT(sector, 0);
+		ASSERT_EQ(sizeof(map), pread(self->image_fd, map, sizeof(map),
+					     (uint64_t)sector * 512));
+		ASSERT_EQ(0, memcmp(map, "FRM2", 4));
+		if (!get32(map + 4))
+			break;
+		sector = get32(map + 4);
+	}
+	ASSERT_EQ(0, get32(map + 4));
+	/* Change padding so that the pointers and image CRCs are still valid. */
+	map[sizeof(map) - 1] ^= 1;
+	ASSERT_EQ(sizeof(map), pwrite(self->image_fd, map, sizeof(map), (uint64_t)sector * 512));
+	ASSERT_EQ(0, fsync(self->image_fd));
+	self->loop = loop_bind(self->image_fd);
+	ASSERT_LE(0, self->loop);
+	snprintf(device, sizeof(device), "/dev/loop%d", self->loop);
+	ASSERT_EQ(-1, mount(device, self->mountpoint, "vfat", 0, "usefree"));
+	ASSERT_EQ(EUCLEAN, errno);
+	ASSERT_EQ(sizeof(unchanged), pread(self->image_fd, unchanged, sizeof(unchanged), 0));
+	ASSERT_EQ(0, memcmp(unchanged, record, sizeof(record)));
+	ASSERT_EQ(sizeof(unchanged), pread(self->image_fd, unchanged, sizeof(unchanged),
+					   fat_start));
+	ASSERT_EQ(0, memcmp(unchanged, fat, sizeof(fat)));
+	loop_clear(self->loop);
+	self->loop = -1;
+
+	map[sizeof(map) - 1] ^= 1;
+	ASSERT_EQ(sizeof(map), pwrite(self->image_fd, map, sizeof(map), (uint64_t)sector * 512));
+	ASSERT_EQ(0, fsync(self->image_fd));
+	recover_relayout(_metadata, self, false);
 }
 
 TEST_F_TIMEOUT(shrink_fault, gpt_move_live_contract, 180)

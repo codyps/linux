@@ -16,6 +16,10 @@ struct fault_disk {
 	atomic_uint persists;
 	atomic_uint grow_publish_write;
 	atomic_uint grow_publish_persist;
+	atomic_uint first_map_write;
+	atomic_uint last_map_write;
+	atomic_uint first_map_persist;
+	atomic_uint last_map_persist;
 	atomic_int hit;
 	unsigned int fail_write;
 	/* If set, match only writes containing this 512-byte sector. */
@@ -34,7 +38,8 @@ struct fault_disk {
 static bool fault_growth_record(const char *data)
 {
 	return !memcmp(data, "FATGRW01", 8) || !memcmp(data, "FATFGW01", 8) ||
-	       !memcmp(data, "FATRSZ01", 8) || !memcmp(data, "FATRSG01", 8);
+	       !memcmp(data, "FATRSZ01", 8) || !memcmp(data, "FATRSG01", 8) ||
+	       !memcmp(data, "FATRSZ02", 8) || !memcmp(data, "FATRSG02", 8);
 }
 
 static int fault_io(int fd, void *buffer, size_t len, bool send)
@@ -71,8 +76,17 @@ static int fault_persist(struct fault_disk *disk, int image, const char *cache,
 	    (!disk->host_cache && fsync(image)))
 		return -1;
 	dirty[sector] = 0;
-	if (atomic_load(&disk->armed) && fault_growth_record(cache + sector * 512))
-		atomic_store(&disk->grow_publish_persist, atomic_load(&disk->persists) + 1);
+	if (atomic_load(&disk->armed)) {
+		unsigned int index = atomic_load(&disk->persists) + 1;
+
+		if (fault_growth_record(cache + sector * 512))
+			atomic_store(&disk->grow_publish_persist, index);
+		if (!memcmp(cache + sector * 512, "FRM2", 4)) {
+			if (!atomic_load(&disk->first_map_persist))
+				atomic_store(&disk->first_map_persist, index);
+			atomic_store(&disk->last_map_persist, index);
+		}
+	}
 	fault_checkpoint(disk);
 	return 0;
 }
@@ -143,6 +157,11 @@ static void fault_serve(int sock, int image, size_t size, struct fault_disk *dis
 				atomic_fetch_add(&disk->writes, 1) + 1 : 0;
 			if (index && len >= 8 && fault_growth_record(payload))
 				atomic_store(&disk->grow_publish_write, index);
+			if (index && len >= 4 && !memcmp(payload, "FRM2", 4)) {
+				if (!atomic_load(&disk->first_map_write))
+					atomic_store(&disk->first_map_write, index);
+				atomic_store(&disk->last_map_write, index);
+			}
 			fail = index && disk->fail_write && index >= disk->fail_write &&
 				(disk->persistent || !atomic_load(&disk->hit));
 			if (disk->fail_write_sector)

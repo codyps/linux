@@ -455,18 +455,35 @@ copies clusters from removed space or from beneath the new metadata.
 It stages updated directories, the reserved region and one FAT image.
 It enlarges the FATs if the final size needs more entries. The resulting
 volume must still meet the FAT32 cluster-count limits and the relocation
-requirements above. Staging requires a contiguous free run for the FAT
-image and reserved region, plus space for relocated data and directories.
-All staging space lies within the requested data area and avoids live
+requirements above. Staging needs free clusters for the FAT image and
+reserved region, plus space for relocated data and directories. If
+there is no contiguous run for the image, the driver uses fragmented
+free clusters and reserves one additional cluster per map block. All
+staging space lies within the requested data area and avoids live
 sectors of the original filesystem. Insufficient space returns ``ENOSPC``.
 
 The driver flushes the staged layout before publishing a ``FATRSZ01`` or
 ``FATRSG01`` record at sector zero of the mounted block device. These
 records use the FAT growth record fields described above. The reserved
 region precedes the FAT in scratch and replaces the single boot sector
-in the boot checksum. The new FAT mirrors and reserved region are
-durable before the final boot sector is published. If the new boot
-sector is elsewhere, the driver then replaces the record with a
+in the boot checksum.
+
+Fragmented staging uses ``FATRSZ02`` or ``FATRSG02``. The scratch pointer
+identifies the first map block. Each map block has a four-byte ``FRM2``
+magic, a little-endian 32-bit next-map sector pointer (zero for the last
+block), and an array of little-endian 32-bit image cluster sector pointers.
+The map blocks and the image clusters each appear in ascending order
+within the requested data area, with the complete map before the image.
+Each map block occupies the first sector of its cluster. The image is
+packed into the listed clusters in order. The record appends a
+little-endian 32-bit CRC of all map blocks in chain order at byte 40.
+The record checksum covers bytes 0 through 35 followed by this map CRC.
+Replay checks the map bounds, ordering and checksum, and the image
+checksums, before installing any replacement metadata.
+
+The new FAT mirrors and reserved region are durable before the final
+boot sector is published. If the new boot sector is elsewhere, the
+driver then replaces the record with a
 ``FATFRN01`` or ``FATGPT01`` locator to it. Open files, directories
 and mappings survive the cutover.
 

@@ -164,8 +164,9 @@ Resizing both ends
 Set ``flags`` and ``scratch_start`` to zero. The smallest extent covering
 both the old and requested ranges must be inside the usable GPT space
 and free of other partitions. The start change must be aligned to the
-FAT32 cluster size. FAT32 also needs staging space inside the requested
-volume as described in :doc:`../filesystems/vfat`.
+FAT32 cluster size. FAT32 can use fragmented staging space inside
+the requested volume and reserves space for its recovery map as
+described in :doc:`../filesystems/vfat`.
 
 While the filesystem is frozen, the kernel first publishes the covering
 extent in both GPT copies. If the covering start is earlier than the
